@@ -22,6 +22,7 @@ import connection.writing.{octets}
 import rows.cells.{Cell}
 import rows.columns.{columns_of}
 import rows.spots.{MORE, Rows}
+import tests.old_tls.{OldTls}
 import tests.pretend.{ACCOUNT, Rules, every_type, start, unhex}
 
 private fn why[T](got: T!) -> String {
@@ -626,4 +627,31 @@ fn test_secrets_with_control_characters_are_hidden() {
 
 fn without_marks(s: String) -> String {
   clean(s, [])
+}
+
+// The tests' own TLS 1.2: nothing came yet, something did, and the other side left.
+fn test_whether_something_waits() -> ! {
+  let door = net.listen_on("127.0.0.1", 0)?
+  let near = net.connect("127.0.0.1", door.port)?
+  match door.accept() {
+    none -> assert(false)
+    some(far) -> {
+      var old = OldTls(far, true)
+      let quiet = old.waiting()
+      assert(not quiet)
+      near.write_bytes(octets([1]))
+      var came = false
+      for _ in 0..1000 {
+        came = old.waiting()
+        if came {
+          break
+        }
+        time.sleep(5)
+      }
+      assert(came)
+      far.close()
+    }
+  }
+  near.close()
+  door.close_listener()
 }

@@ -6,6 +6,7 @@ import process
 import shared
 import sqlserver
 import time
+import pool.pooling.{Ask, keep}
 import tests.pretend.{ACCOUNT, Rules, start}
 
 private fn why[T](got: T!) -> String {
@@ -120,6 +121,37 @@ fn test_a_process_that_crashes_with_a_connection() -> ! {
   db.close()
   p.stop()
 }
+
+// Whoever asked and ended before its turn, or waited too long, doesn't get the
+// connection: the next one does.
+fn test_whoever_left_the_queue_is_passed_over() -> ! {
+  let p = start(Rules())?
+  let box: Channel[Ask] = channel(4)
+  let gone = spawn nothing()
+  let _ = gone.wait()
+  let left: Channel[sqlserver.Conn!] = channel(1)
+  let late: Channel[sqlserver.Conn!] = channel(1)
+  let mine: Channel[sqlserver.Conn!] = channel(1)
+  // The three ask before the pool looks.
+  box.send(pooling.Take(left, gone, 0))
+  box.send(pooling.Take(late, process.current(), 1))
+  box.send(pooling.Take(mine, process.current(), 0))
+  spawn keep(box, 1, p.connect()?)
+  match mine.receive_within(10_000).value() {
+    some(got) -> got?.ping()?
+    none -> panic("nobody lent it")
+  }
+  for other in [left, late] {
+    match other.receive_within(1).value() {
+      some(_) -> panic("lent to somebody who left")
+      none -> {}
+    }
+  }
+  box.send(pooling.Shut)
+  p.stop()
+}
+
+private fn nothing() {}
 
 private fn hold(db: sqlserver.Conn, ready: Channel[Bool]) {
   let c = db.acquire() catch e { panic(e.message) }

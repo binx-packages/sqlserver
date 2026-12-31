@@ -472,7 +472,10 @@ type Session {
           let answer = self.message()
           match answer {
             some(_) -> self.ear.hear("answered")
-            none -> return false
+            none -> {
+              self.ear.hear("hung up")
+              return false
+            }
           }
         }
       }

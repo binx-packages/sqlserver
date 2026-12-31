@@ -385,6 +385,14 @@ fn test_a_login_of_your_own() -> ! {
   let endless = sqlserver.settings("Server=localhost,{q.port};Certificate=tests/data/ca.pem")?.with_login(fn(_b) => octets([1]))
   assert(why(endless.open()).contains("no place here"))
   assert(q.ear.times("answered") <= 10)
+  // The client ends it: the server sees the connection close.
+  for _ in 0..1000 {
+    if q.ear.times("hung up") > 0 {
+      break
+    }
+    time.sleep(5)
+  }
+  assert_eq(q.ear.times("hung up"), 1)
   q.stop()
 }
 
