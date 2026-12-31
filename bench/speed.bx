@@ -4,6 +4,7 @@
   the Go and the Rust program.
 */
 
+import env
 import sqlserver
 import time
 
@@ -22,6 +23,8 @@ fn show(name: String, since: Int, n: Int, answer: Int) {
 }
 
 fn main() -> ! {
+  // The other way of loading, value after value.
+  let tuned = (env.get("TUNED") ?? "") == "1"
   let db = sqlserver.connect("Server=127.0.0.1,27055;User ID=app;Password='p@ss;w0rd é';Database=shop;Encrypt=no;Clear Password=yes")?
 
   // The server makes these rows once: not measured.
@@ -52,7 +55,13 @@ fn main() -> ! {
     let t = time.now_ns()
     var load = db.bulk_into("orders", ["id", "big", "float", "city"], sqlserver.BulkOptions())?
     var rows: List[List[sqlserver.Value]] = []
-    for i in 0..ROWS {
+    for i in 0..(tuned ? ROWS : 0) {
+      load.int(i)?
+      load.int(i * 1000)?
+      load.float(1.5)?
+      load.text("Québec")?
+    }
+    for i in 0..(tuned ? 0 : ROWS) {
       rows.push([sqlserver.integer(i), sqlserver.integer(i * 1000), sqlserver.real(1.5), sqlserver.text("Québec")])
       if rows.len() == 1000 {
         load.add(rows)?

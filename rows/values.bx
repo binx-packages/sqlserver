@@ -390,15 +390,7 @@ extend Writer {
     match k.type {
       0x26 -> {
         let n = whole_of(v.form, k)?
-        let half = k.size == 8 ? 0 : 1 << (8 * k.size - 1)
-        let fits = k.size == 8 or (k.size == 1 ? n >= 0 and n < 256 : n >= -half and n < half)
-        if not fits {
-          return unfit(k, "it's too large")
-        }
-        self.size_of(k)
-        for i in 0..k.size {
-          self.byte(n >> (8 * i))
-        }
+        self.whole(n, k)?
       }
 
       0x68 -> {
@@ -419,7 +411,13 @@ extend Writer {
         self.bytes(guid_bytes(plain(v.form), k)?)
       }
 
-      0xE7, 0xEF, 0xF1 -> self.sized(utf16(plain(v.form)), k)?
+      0xE7, 0xEF, 0xF1 -> {
+        if k.shape == kinds.Medium {
+          self.words(plain(v.form), k)?
+        } else {
+          self.sized(utf16(plain(v.form)), k)?
+        }
+      }
       0xA7, 0xAF -> self.sized(narrow(plain(v.form), k)?, k)?
 
       0xA5, 0xAD -> {
@@ -434,11 +432,39 @@ extend Writer {
     }
   }
 
+  // A whole number, for a column of them.
+  var fn whole(self, n: Int, k: Kind) -> ! {
+    let half = k.size == 8 ? 0 : 1 << (8 * k.size - 1)
+    let fits = k.size == 8 or (k.size == 1 ? n >= 0 and n < 256 : n >= -half and n < half)
+    if not fits {
+      return unfit(k, "it's too large")
+    }
+    self.size_of(k)
+    match k.size {
+      4 -> self.int32(n)
+      8 -> self.int64(n)
+      2 -> self.int16(n)
+      _ -> self.byte(n)
+    }
+  }
+
   // The length, for a type that has one before each value.
   private var fn size_of(self, k: Kind) {
     if k.shape != kinds.Fixed {
       self.byte(k.size)
     }
+  }
+
+  // Text with its length in two bytes, which is known after it's written.
+  var fn words(self, s: String, k: Kind) -> ! {
+    let at = self.len()
+    self.int16(0)
+    self.text(s)
+    let size = self.len() - at - 2
+    if size > k.most {
+      return unfit(k, "it's too long")
+    }
+    self.fill16(at, size)
   }
 
   // Bytes with their length in two bytes, or in pieces.
@@ -460,7 +486,11 @@ extend Writer {
   }
 
   private var fn float(self, f: Form, k: Kind) -> ! {
-    let x = float_of(f, k)?
+    self.number(float_of(f, k)?, k)
+  }
+
+  // A number with a point, for a column of 4 or 8 bytes.
+  var fn number(self, x: Float, k: Kind) {
     self.size_of(k)
     if k.size == 4 {
       self.int32(math.float32_bits(x))
@@ -622,6 +652,10 @@ private fn clock_words(t: time.Time, code: Int) -> String {
 }
 
 private fn whole_of(f: Form, k: Kind) -> Int! {
+  match f {
+    Whole(n, _) -> return n
+    _ -> {}
+  }
   let s = plain(f)
   match s {
     "true" -> return 1

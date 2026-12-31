@@ -12,8 +12,11 @@ import queries.names.{identifier, identifiers, parts_of}
 import pool.pooling.{Ask}
 import rows.cells.{shown}
 import rows.columns.{Columns}
-import rows.kinds.{Kind, Shape, NVARCHAR, VARBINARY, VARCHAR}
-import rows.values.{Value, declared}
+import rows.kinds.{FLOATN, INTN, Kind, NVARCHAR, VARBINARY, VARCHAR}
+import rows.values.{Value, declared, integer, real}
+
+// The bytes of whole rows that wait to go together.
+let FULL = 32_000
 
 /*
   How the server takes the rows. As it is, it checks nothing that the table's constraints
@@ -191,6 +194,10 @@ type Bulk {
   // This load took its connection from the pool, and gives it back.
   private borrowed: Bool
   private sent: Int = 0
+
+  // The column whose turn it is, for `int`, `text` and the others, and where its value starts.
+  private column: Int = 0
+  private start: Int = 0
   private over: Bool = false
 
   // More rows. They go to the server when a packet of them is full. A value that can't go
@@ -199,20 +206,93 @@ type Bulk {
     if self.over {
       return Invalid("sqlserver: this load ended")
     }
-    var w = Writer()
+    self.whole_rows()?
+    let start = self.held.len()
     for i, row in rows {
       if row.len() != self.columns.len() {
+        self.held.back_to(start)
         return Invalid("sqlserver: a row of the load has {row.len()} values, and {self.columns.len()} columns were named")
       }
-      w.byte(0xD1)
+      self.held.byte(0xD1)
       for c, v in row {
-        w.value(v, self.types[c]) catch e {
+        self.held.value(v, self.types[c]) catch e {
+          self.held.back_to(start)
           return Invalid("{e.message} (row {i + 1}, column {shown(self.columns[c])})")
         }
       }
     }
-    self.held.bytes(w.done())
     self.send(false)?
+  }
+
+  /*
+    One value after the other, with no list between: the fastest way. Each goes to the
+    next column, and a row ends with its last one. A value that can't go there leaves the
+    row without it, and the next one takes its place.
+  */
+  var fn int(self, n: Int) -> ! {
+    let k = self.next()?
+    if k.type != INTN {
+      return self.put(integer(n), k)
+    }
+    self.held.whole(n, k) catch e { return self.unfit(e) }
+    self.placed()?
+  }
+
+  var fn float(self, x: Float) -> ! {
+    let k = self.next()?
+    if k.type != FLOATN {
+      return self.put(real(x), k)
+    }
+    self.held.number(x, k)
+    self.placed()?
+  }
+
+  var fn text(self, s: String) -> ! {
+    let k = self.next()?
+    if k.type != NVARCHAR or k.shape != kinds.Medium {
+      return self.put(values.text(s), k)
+    }
+    self.held.words(s, k) catch e { return self.unfit(e) }
+    self.placed()?
+  }
+
+  // Any other value: `load.value(sqlserver.decimal(19.99))`.
+  var fn value(self, v: Value) -> ! {
+    let k = self.next()?
+    self.put(v, k)?
+  }
+
+  // The type of the column whose turn it is.
+  private var fn next(self) -> Kind! {
+    if self.over {
+      return Invalid("sqlserver: this load ended")
+    }
+    if self.column == 0 {
+      self.held.byte(0xD1)
+    }
+    self.start = self.held.len()
+    self.types[self.column]
+  }
+
+  private var fn put(self, v: Value, k: Kind) -> ! {
+    self.held.value(v, k) catch e { return self.unfit(e) }
+    self.placed()?
+  }
+
+  private var fn unfit(self, e: Error) -> Error {
+    // The mark of a row goes too, when this was its first value.
+    self.held.back_to(self.column == 0 ? self.start - 1 : self.start)
+    Invalid("{e.message} (column {shown(self.columns[self.column])})")
+  }
+
+  private var fn placed(self) -> ! {
+    self.column += 1
+    if self.column == self.types.len() {
+      self.column = 0
+      if self.held.len() > FULL {
+        self.send(false)?
+      }
+    }
   }
 
   // The end: the server takes the rows, all or none, and says how many.
@@ -220,6 +300,7 @@ type Bulk {
     if self.over {
       return Invalid("sqlserver: this load ended")
     }
+    self.whole_rows()?
     self.held.byte(0xFD)
     self.held.int32(0)
     self.held.int64(0)
@@ -240,6 +321,12 @@ type Bulk {
       }
     }
     out?.affected
+  }
+
+  private fn whole_rows(self) -> ! {
+    if self.column > 0 {
+      return Invalid("sqlserver: the last row of the load has {self.column} of its {self.columns.len()} values")
+    }
   }
 
   // Leaves it there: nothing is loaded. The connection ends, since the server is in the

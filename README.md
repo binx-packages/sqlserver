@@ -278,6 +278,20 @@ load.add(second)?
 let count = load.done()?
 ```
 
+The fastest way has no lists: each value goes to the next column, and a row ends with its last one.
+
+```
+var load = db.bulk_into("dbo.orders", ["id", "city", "total"], sqlserver.BulkOptions())?
+for i, city in cities {
+  load.int(i)?
+  load.text(city)?
+  load.value(sqlserver.decimal(19.99))?
+}
+let count = load.done()?
+```
+
+`int`, `float` and `text` take BinX's own values, and `value` takes all the others. A value that doesn't fit gives a failure and isn't in the load: the next one takes its place.
+
 `load.stop()` leaves it, and nothing is loaded. **As SQL Server loads,** and what makes it quick: the table's constraints aren't checked, its triggers don't run, identity columns get the server's numbers, and NULL becomes a column's default. `BulkOptions` changes each: `check_constraints`, `fire_triggers`, `keep_identity`, `keep_nulls`; and `table_lock`, `rows`, `kilobytes` and `order` tell the server what helps it.
 
 ## The pool

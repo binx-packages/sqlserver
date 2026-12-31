@@ -131,6 +131,16 @@ fn test_a_load() -> ! {
   load.add(second)?
   let all = load.done()?
   assert_eq(all, 2)
+
+  let cities = ["Laval", "Québec", "Gatineau"]
+  load = db.bulk_into("dbo.orders", ["id", "city", "total"], sqlserver.BulkOptions())?
+  for i, city in cities {
+    load.int(i)?
+    load.text(city)?
+    load.value(sqlserver.decimal(19.99))?
+  }
+  let count_again = load.done()?
+  assert_eq(count_again, 3)
   db.close()
   p.stop()
 }

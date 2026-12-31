@@ -24,7 +24,7 @@ uptime
 turn=0
 while [ $turn -lt "${TURNS:-7}" ]; do
   "$dir/speed" >> "$dir/all.txt"
-  "$dir/tuned" | sed 's/|sqlserver|/|sqlserver (tuned)|/' >> "$dir/all.txt"
+  TUNED=1 "$dir/tuned" | sed 's/|sqlserver|/|sqlserver (tuned)|/' >> "$dir/all.txt"
   "$target/release/sqlserverbench" >> "$dir/all.txt"
   "$dir/go" >> "$dir/all.txt"
   turn=$((turn + 1))

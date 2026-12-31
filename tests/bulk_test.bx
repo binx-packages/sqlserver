@@ -83,6 +83,80 @@ fn test_many_rows_in_pieces() -> ! {
   p.stop()
 }
 
+// Value after value, with no lists between.
+fn test_a_load_value_after_value() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  var load = db.bulk_into("orders", ["id", "big", "float", "city"], sqlserver.BulkOptions())?
+  for i in 0..2000 {
+    load.int(i)?
+    load.int(5_000_000_000 + i)?
+    load.float(1.5)?
+    load.text("Québec")?
+  }
+  assert_eq(load.done()?, 2000)
+  let rows = db.query("loaded")?
+  assert_eq(rows.len(), 2000)
+  let last = rows[1999]
+  assert_eq("{last.int("id") ?? 0} {last.int("big") ?? 0} {last.float("float") ?? 0} {last.string("city") ?? ""}", "1999 5000001999 1.5 Québec")
+
+  // A value for a column of another type goes as `add` sends it.
+  load = db.bulk_into("orders", ["city", "id", "float"], sqlserver.BulkOptions())?
+  load.value(sqlserver.null_value())?
+  load.text("7")?
+  load.int(3)?
+  load.float(2.5)?
+  load.float(4.0)?
+  load.float(0.25)?
+  assert_eq(load.done()?, 2)
+  let two = db.query("loaded")?
+  assert_eq(two[0].string("city"), none)
+  assert_eq(two[0].int("id") ?? 0, 7)
+  assert_eq(two[1].string("city") ?? "", "2.5")
+  assert_eq(two[1].float("float") ?? 0.0, 0.25)
+  db.close()
+  p.stop()
+}
+
+private fn said(out: !) -> String {
+  match out {
+    ok -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+fn test_values_that_do_not_fit_leave_the_load_whole() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  var load = db.bulk_into("orders", ["id", "city"], sqlserver.BulkOptions())?
+  let out1: ! = load.int(5_000_000_000)
+  assert(said(out1).contains("too large (column \"id\")"))
+  let out2: ! = load.text("x")
+  assert(said(out2).contains("(column \"id\")"))
+  load.int(1)?
+  let out3: ! = load.text("x".repeat(60))
+  assert(said(out3).contains("too long (column \"city\")"))
+
+  // Half a row can't end, and lists can't come in its middle.
+  let out4: Int! = load.done()
+  assert(why(out4).contains("has 1 of its 2 values"))
+  let out5: ! = load.add([])
+  assert(said(out5).contains("has 1 of its 2 values"))
+  load.text("Laval")?
+
+  // Nothing of a list of rows goes when one of them can't.
+  let out6: ! = load.add([[sqlserver.integer(2), sqlserver.text("a")], [sqlserver.integer(3), sqlserver.text("x".repeat(60))]])
+  assert(said(out6).contains("(row 2, column \"city\")"))
+  assert_eq(load.done()?, 1)
+  let rows = db.query("loaded")?
+  assert_eq(rows.len(), 1)
+  assert_eq(rows[0].string("city") ?? "", "Laval")
+  let out7: ! = load.int(1)
+  assert(said(out7).contains("this load ended"))
+  db.close()
+  p.stop()
+}
+
 fn test_loads_that_cannot_be() -> ! {
   let p = start(Rules())?
   let one = [[sqlserver.integer(1)]]

@@ -12,24 +12,20 @@ type Writer {
   }
 
   var fn int16(self, n: Int) {
-    self.data.push(n & 255)
-    self.data.push((n >> 8) & 255)
+    self.data.push_int16_le(n & 65535)
   }
 
   // Two bytes with the highest first: PRELOGIN's places and lengths.
   var fn int16_be(self, n: Int) {
-    self.data.push((n >> 8) & 255)
-    self.data.push(n & 255)
+    self.data.push_int16_be(n & 65535)
   }
 
   var fn int32(self, n: Int) {
-    self.int16(n & 65535)
-    self.int16((n >> 16) & 65535)
+    self.data.push_int32_le(n & 4294967295)
   }
 
   var fn int64(self, n: Int) {
-    self.int32(n & 4294967295)
-    self.int32((n >> 32) & 4294967295)
+    self.data.push_int64_le(n)
   }
 
   var fn bytes(self, b: Bytes) {
@@ -45,8 +41,7 @@ type Writer {
     while at < n {
       let c = b.byte(at)
       if c < 128 {
-        self.data.push(c)
-        self.data.push(0)
+        self.data.push_int16_le(c)
         at += 1
       } else if c < 224 {
         self.int16(((c & 31) << 6) | (b.byte(at + 1) & 63))
@@ -78,9 +73,17 @@ type Writer {
 
   // Puts `n` in the four bytes at `at`, which were left for it.
   var fn fill32(self, at: Int, n: Int) {
-    for i in 0..4 {
-      self.data[at + i] = (n >> (8 * i)) & 255
-    }
+    self.data.set_int32_le(at, n)
+  }
+
+  // The same in two bytes.
+  var fn fill16(self, at: Int, n: Int) {
+    self.data.set_int16_le(at, n)
+  }
+
+  // Forgets what was written after the first `n` bytes.
+  var fn back_to(self, n: Int) {
+    self.data.truncate(n)
   }
 
   fn len(self) -> Int {
