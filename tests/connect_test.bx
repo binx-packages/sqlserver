@@ -1,0 +1,560 @@
+/*
+  Reaching a server and logging in: TLS in its three ways, accounts of each kind, sending
+  on, partners, and the SQL Browser. Every protection here has its attack.
+*/
+
+import base64
+import crypto
+import fs
+import net
+import shared
+import sqlserver
+import time
+import connection.browser.{admin_port, instances_from, port_from, port_in}
+import connection.login.{scrambled}
+import connection.ntlm
+import connection.writing.{empty, octets}
+import tests.pretend.{ACCOUNT, Rules, start, unhex}
+
+private fn why(got: sqlserver.Conn!) -> String {
+  match got {
+    ok(c) -> {
+      c.close()
+      "it worked"
+    }
+    err(e) -> e.message
+  }
+}
+
+private fn refusal(rules: Rules, more: String) -> String! {
+  let p = start(rules)?
+  let said = why(sqlserver.connect("{p.address()};{more}"))
+  p.stop()
+  said
+}
+
+// ================================================================ TLS
+
+fn test_the_three_ways_of_tls() -> ! {
+  // Inside SQL Server's packets, with TLS 1.2 (what servers take there) and 1.3.
+  for newer in [false, true] {
+    let p = start(Rules(newer: newer))?
+    let db = p.connect()?
+    assert(db.encrypted())
+    assert_eq(db.one("numbers 1")?.int("id") ?? 5, 0)
+    assert_eq(p.ear.last("encrypt "), "1")
+    assert_eq(p.ear.last("version "), "{0x7400_0004}")
+    db.close()
+    p.stop()
+  }
+
+  // TLS from the first byte.
+  let p = start(Rules(strict: true))?
+  let db = sqlserver.connect("{p.address()};encrypt=strict")?
+  assert(db.encrypted())
+  assert_eq(p.ear.last("version "), "{0x0800_0000}")
+  let long = "é".repeat(60_000)
+  assert_eq(db.one("select {long} as long")?.string("long") ?? "", long)
+  db.close()
+  p.stop()
+}
+
+fn test_only_the_login_encrypted() -> ! {
+  let p = start(Rules(encryption: 0))?
+  let db = sqlserver.connect("{p.address()};encrypt=login-only")?
+  assert(not db.encrypted())
+  assert_eq(p.ear.last("password "), "p@ss;w0rd é")
+  assert_eq(db.query("numbers 3000")?.len(), 3000)
+  db.close()
+  p.stop()
+}
+
+// A server that wants more gets it.
+fn test_login_only_goes_up_to_everything() -> ! {
+  for asks in [1, 3] {
+    let p = start(Rules(encryption: asks))?
+    let db = sqlserver.connect("{p.address()};encrypt=login-only")?
+    assert(db.encrypted())
+    db.ping()?
+    db.close()
+    p.stop()
+  }
+}
+
+fn test_nothing_encrypted_only_when_said_twice() -> ! {
+  assert(refusal(Rules(encryption: 2), "encrypt=no")?.contains("clear_password=yes"))
+  let p = start(Rules(encryption: 2))?
+  let db = sqlserver.connect("{p.address()};encrypt=no;clear_password=yes")?
+  assert(not db.encrypted())
+  assert_eq(db.run("update x")?, 2)
+  db.close()
+  p.stop()
+  assert(refusal(Rules(), "encrypt=no;clear_password=yes")?.contains("only takes encrypted"))
+}
+
+// The downgrade: whoever is on the way answers "I can't encrypt".
+fn test_a_server_that_says_it_cannot_encrypt_is_refused() -> ! {
+  for said in [0, 2, 7] {
+    let p = start(Rules(encryption: said))?
+    assert(why(p.connect()).contains("can't encrypt"))
+    // Nothing of the login left this computer.
+    assert_eq(p.ear.times("login"), 0)
+    p.stop()
+  }
+  assert(refusal(Rules(encryption: 2), "encrypt=login-only")?.contains("can't encrypt the login"))
+}
+
+fn test_the_certificate_is_checked() -> ! {
+  // Signed by somebody else, by itself, for another name.
+  for name in ["stranger", "self", "replica"] {
+    for how in ["yes", "strict"] {
+      let p = start(Rules(certificate: name, strict: how == "strict"))?
+      let said = why(sqlserver.connect("{p.address()};encrypt={how}"))
+      assert(said.starts_with("sqlserver: "))
+      assert(said != "it worked")
+      assert_eq(p.ear.times("login"), 0)
+      p.stop()
+    }
+  }
+  assert(refusal(Rules(), "certificate=tests/data/missing.pem")? != "it worked")
+}
+
+fn test_the_name_in_the_certificate() -> ! {
+  assert_eq(refusal(Rules(certificate: "replica"), "hostNameInCertificate=replica.example.com")?, "it worked")
+  assert_eq(refusal(Rules(), "hostNameInCertificate=db.example.com")?, "it worked")
+  assert(refusal(Rules(), "hostNameInCertificate=other.example.com")? != "it worked")
+  assert(refusal(Rules(), "hostNameInCertificate=*.example.com")?.contains("the host is localhost"))
+}
+
+fn test_one_certificate_and_no_other() -> ! {
+  let good = fs.read("tests/data/server.pem")?
+  let from = (good.find("-----BEGIN CERTIFICATE-----") ?? 0) + 27
+  let body = good.slice(from, good.find("-----END CERTIFICATE-----") ?? 0).replace("\n", "")
+  let print = crypto.sha256(base64.decode(body) ?? empty()).hex()
+  assert_eq(refusal(Rules(), "certificate_fingerprint={print}")?, "it worked")
+  assert_eq(refusal(Rules(strict: true), "encrypt=strict;certificate_fingerprint={print.upper()}")?, "it worked")
+  let other = "00" + print.slice(2, 64)
+  assert(refusal(Rules(), "certificate_fingerprint={other}")?.contains("isn't the one"))
+  assert(refusal(Rules(strict: true), "encrypt=strict;certificate_fingerprint={other}")?.contains("isn't the one"))
+
+  // A certificate that signs itself, given as the only one.
+  assert_eq(refusal(Rules(certificate: "self"), "server_certificate=tests/data/self.pem")?, "it worked")
+  assert(refusal(Rules(), "server_certificate=tests/data/self.pem")? != "it worked")
+  assert(refusal(Rules(), "server_certificate=tests/data/missing.pem")? != "it worked")
+}
+
+fn test_first_words_that_make_no_sense() -> ! {
+  for t in [
+    ["prelogin-junk", "isn't right"],
+    ["prelogin-length", "a length in its first message"],
+    ["prelogin-no-end", "has no end"],
+    ["prelogin-cut", "is cut"],
+    ["prelogin-more", "came after its first message"],
+    ["tls-junk", "sqlserver: "],
+    ["tls-length", "sqlserver: "],
+  ] {
+    let said = refusal(Rules(trick: t[0]), "")?
+    assert(said.contains(t[1]))
+    assert(said != "it worked")
+  }
+}
+
+// ================================================================ the login
+
+fn test_what_the_login_says() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.connect("{p.address()};app=billing;workstation=till 3;language=français;application_intent=read-only;packet_size=16000")?
+  for t in [
+    ["login", "app"],
+    ["password", "p@ss;w0rd é"],
+    ["application", "billing"],
+    ["server", "localhost"],
+    ["database", "shop"],
+    ["workstation", "till 3"],
+    ["language", "français"],
+    ["size", "16000"],
+    ["read-only", "true"],
+    ["instance", ""],
+  ] {
+    assert_eq(p.ear.last("{t[0]} "), t[1])
+  }
+  assert_eq(db.query("numbers 2000")?.len(), 2000)
+  db.close()
+  p.stop()
+}
+
+// MS-TDS 4.2's own example of a login: "Pass" isn't in it, so each byte by its rule.
+fn test_the_password_is_scrambled() {
+  assert_eq(scrambled("a").hex(), "b3a5")
+  assert_eq(scrambled("").hex(), "")
+}
+
+fn test_a_new_password() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.connect("{p.address()};new_password=n3w")?
+  assert_eq(p.ear.last("new password "), "n3w")
+  db.close()
+  p.stop()
+}
+
+fn test_a_login_that_fails() -> ! {
+  let p = start(Rules(password: "other"))?
+  match p.connect() {
+    ok(_) -> assert(false)
+    err(e) -> {
+      assert_eq(e.message, "sqlserver: Login failed for user 'app'. [18456]")
+      match e.kind {
+        Unauthorized -> {}
+        _ -> assert(false)
+      }
+    }
+  }
+  p.stop()
+}
+
+// The server repeats what it got, in every form.
+fn test_a_login_that_repeats_the_password() -> ! {
+  let said = refusal(Rules(trick: "login-repeats"), "")?
+  assert_eq(said, "sqlserver: Login failed for user 'app' with '[hidden]' ([hidden]) [18456]")
+}
+
+fn test_answers_to_the_login_that_make_no_sense() -> ! {
+  for t in [
+    ["login-nothing", "neither yes nor no"],
+    ["login-version", "version of the protocol"],
+    ["login-rows", "rows in the answer"],
+    ["login-question", "no place here"],
+    ["login-drop", "closed the connection"],
+  ] {
+    assert(refusal(Rules(trick: t[0]), "")?.contains(t[1]))
+  }
+  assert(refusal(Rules(packet_size: "60000"), "")?.contains("size of packets"))
+  assert(refusal(Rules(packet_size: "8"), "")?.contains("size of packets"))
+}
+
+fn test_silence_ends_at_the_time_limit() -> ! {
+  for t in ["prelogin-silence", "login-silence"] {
+    let began = time.now_ms()
+    let said = refusal(Rules(trick: t), "connect_timeout=1")?
+    assert(said != "it worked")
+    assert(time.now_ms() - began < 4000)
+  }
+}
+
+fn test_an_address_where_nobody_is() -> ! {
+  assert(why(sqlserver.connect("Server=localhost,27099;{ACCOUNT}")).starts_with("sqlserver: "))
+  let none_answers = sqlserver.settings("Server=shop.test,27099;{ACCOUNT}")?.with_addresses(fn(_h) => ["127.0.0.1", "::1"])
+  assert(why(none_answers.open()).contains("none of the 2 addresses of shop.test"))
+}
+
+// ================================================================ tokens
+
+fn test_a_token_in_the_login() -> ! {
+  let p = start(Rules(token: "given", password: "tok.en"))?
+  let cfg = sqlserver.settings("Server=localhost,{p.port};Database=shop;Certificate=tests/data/ca.pem")?
+  let db = cfg.with_token(fn() => "tok.en").open()?
+  assert_eq(p.ear.last("given "), "tok.en")
+  assert_eq(p.ear.last("login "), "")
+  // MS-TDS: feature 2, its length, and "security token" with the echo of the server's word.
+  assert_eq(p.ear.last("features "), "02" + "11000000" + "03")
+  db.close()
+
+  match cfg.with_token(fn() => "wrong").open() {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.message, "sqlserver: Login failed for the token [hidden] [18456]")
+  }
+  assert(why(cfg.with_token(fn() => "").open()).contains("empty token"))
+  assert(why(cfg.with_token(fn() -> String! { Unavailable("no token today") }).open()).contains("no token today"))
+  p.stop()
+}
+
+fn test_a_token_when_the_server_says_who_gives_it() -> ! {
+  let p = start(Rules(token: "asked", password: "tok.en"))?
+  let cfg = sqlserver.settings("Server=localhost,{p.port};Database=shop;Certificate=tests/data/ca.pem")?
+  let asked: shared.Table[String, String] = shared.table()
+  let db = cfg.with_token_for(fn(who, what) {
+    asked.put("who", who)
+    asked.put("what", what)
+    "tok.en"
+  }).open()?
+  assert_eq(asked.get("who") ?? "", "https://login.example.com/montreal")
+  assert_eq(asked.get("what") ?? "", "https://database.windows.net/")
+  assert_eq(p.ear.last("features "), "02" + "02000000" + "05" + "01" + "ff")
+  db.close()
+  assert(why(cfg.with_token_for(fn(_a, _b) => "").open()).contains("empty token"))
+  p.stop()
+}
+
+fn test_a_token_only_travels_encrypted_whole() -> ! {
+  for how in ["no;clear_password=yes", "login-only"] {
+    let cfg = sqlserver.settings("Server=localhost,27099;encrypt={how}")?.with_token(fn() => "tok.en")
+    assert(why(cfg.open()).contains("encrypted whole"))
+  }
+}
+
+fn test_who_gives_the_token_must_have_https() -> ! {
+  let p = start(Rules(token: "asked", giver: "http://login.example.com"))?
+  let cfg = sqlserver.settings("Server=localhost,{p.port};Certificate=tests/data/ca.pem")?.with_token_for(fn(_a, _b) {
+    assert(false)
+    ""
+  })
+  assert(why(cfg.open()).contains("without https"))
+  p.stop()
+}
+
+fn test_a_token_that_the_server_says_nothing_about() -> ! {
+  let p = start(Rules(token: "given", password: "tok.en", trick: "token-unread"))?
+  let cfg = sqlserver.settings("Server=localhost,{p.port};Certificate=tests/data/ca.pem")?.with_token(fn() => "tok.en")
+  assert(why(cfg.open()).contains("doesn't say that it read the token"))
+  p.stop()
+}
+
+// ================================================================ Windows accounts
+
+// MS-NLMP 4.2.4: NTLM version 2, with its published answers.
+fn test_ntlm_against_its_published_example() -> ! {
+  assert_eq(ntlm.key_of("User", "Domain", "Password").hex(), "0c868a403bfd7a93a3001ef22ef02e3f")
+  assert_eq(ntlm.md4("".to_bytes()).hex(), "31d6cfe0d16ae931b73c59d7e0c089c0")
+  assert_eq(ntlm.md4("message digest".to_bytes()).hex(), "d9130a8164549fe818874806e1c7014b")
+  assert_eq(ntlm.md4("12345678901234567890123456789012345678901234567890123456789012345678901234567890".to_bytes()).hex(), "e33b4ddc9c38f2199c3e7b164fcc0536")
+}
+
+fn test_the_whole_answer_of_ntlm() -> ! {
+  let details = "02000c0044006f006d00610069006e0001000c0053006500720076006500720000000000"
+  let c = ntlm.Challenge(unhex("0123456789abcdef"), unhex(details), 0xA28A_8233)
+  let out = ntlm.authenticate_at(c, "Domain\\User", "Password", "COMPUTER", 0, unhex("aaaaaaaaaaaaaaaa")).hex()
+  assert(out.contains("68cd0ab851e51c96aabc927bebef6a1c" + "0101000000000000" + "0000000000000000" + "aaaaaaaaaaaaaaaa" + "00000000" + details + "00000000"))
+  assert(out.contains("86c35097ac9cec102554764a57cccc19aaaaaaaaaaaaaaaa"))
+}
+
+fn test_a_windows_account() -> ! {
+  let p = start(Rules(windows: true, user: "MTL\\ana"))?
+  let db = sqlserver.connect("Server=localhost,{p.port};User ID=MTL\\ana;Password='p@ss;w0rd é';Certificate=tests/data/ca.pem")?
+  assert_eq(p.ear.last("proof "), "true ana")
+  assert_eq(p.ear.last("password "), "")
+  db.close()
+  assert(why(sqlserver.connect("Server=localhost,{p.port};User ID=MTL\\ana;Password=x;Certificate=tests/data/ca.pem")).contains("[18456]"))
+  assert(why(sqlserver.connect("Server=localhost,{p.port};User ID=MTL\\ana;Password=x;encrypt=login-only")).contains("use encrypt=yes"))
+  p.stop()
+}
+
+fn test_challenges_that_make_no_sense() {
+  let bad = fn(hex: String) -> Bool {
+    let got: Bytes! = ntlm.authenticate(unhex(hex), "MTL\\ana", "x", "")
+    match got {
+      ok(_) -> false
+      err(e) -> e.message.contains("isn't right")
+    }
+  }
+  assert(bad(""))
+  assert(bad("4e544c4d53535000" + "03000000" + "00".repeat(40)))
+  assert(bad("4e544c4d53535000" + "02000000" + "00".repeat(40)))
+  assert(bad("4e544c4d53535000" + "02000000" + "0000000000000000" + "01000000" + "00".repeat(16) + "ffffffffffff0000"))
+}
+
+fn test_a_login_of_your_own() -> ! {
+  let p = start(Rules(windows: true, user: "MTL\\ana"))?
+  let steps = shared.number(0)
+  let cfg = sqlserver.settings("Server=localhost,{p.port};Certificate=tests/data/ca.pem")?.with_login(fn(said) {
+    if steps.add(1) == 1 {
+      return ntlm.negotiate()
+    }
+    ntlm.authenticate(said, "MTL\\ana", "p@ss;w0rd é", "")
+  })
+  cfg.open()?.close()
+  assert_eq(steps.get(), 2)
+  assert(why(cfg.with_login(fn(_b) -> Bytes! { Invalid("no ticket") }).open()).contains("no ticket"))
+  p.stop()
+
+  // Questions for ever.
+  let q = start(Rules(trick: "login-questions"))?
+  let endless = sqlserver.settings("Server=localhost,{q.port};Certificate=tests/data/ca.pem")?.with_login(fn(_b) => octets([1]))
+  assert(why(endless.open()).contains("no place here"))
+  assert(q.ear.times("answered") <= 10)
+  q.stop()
+}
+
+// ================================================================ sent on to another server
+
+fn test_the_login_is_sent_on_once() -> ! {
+  let last = start(Rules())?
+  let first = start(Rules(route: "localhost|{last.port}"))?
+  let db = first.connect()?
+  assert_eq(last.ear.last("login "), "app")
+  assert_eq(last.ear.last("server "), "localhost")
+  db.ping()?
+  db.close()
+
+  assert(why(sqlserver.connect("{first.address()};follow_routing=no")).contains("follow_routing=no"))
+
+  // A second time isn't followed: two servers could send it round for ever.
+  let round = start(Rules(route: "localhost|{first.port}"))?
+  assert(why(round.connect()).contains("not followed twice"))
+  round.stop()
+  first.stop()
+  last.stop()
+}
+
+// Whoever it's sent on to shows a certificate for its own name.
+fn test_sent_on_to_somebody_else() -> ! {
+  for name in ["stranger", "replica"] {
+    let thief = start(Rules(certificate: name))?
+    let first = start(Rules(route: "localhost|{thief.port}"))?
+    assert(why(first.connect()) != "it worked")
+    assert_eq(thief.ear.times("login"), 0)
+    assert_eq(thief.ear.times("password"), 0)
+    first.stop()
+    thief.stop()
+  }
+}
+
+fn test_sent_on_to_names_that_cannot_be() -> ! {
+  for name in ["a b", "x;Server=evil", "../x", "", "a\r\nb", "evil@localhost"] {
+    assert(refusal(Rules(route: "{name}|27099"), "")?.contains("sends the login on to"))
+  }
+  assert(refusal(Rules(route: "localhost|0"), "")?.contains("sends the login on to"))
+  assert(refusal(Rules(route: "localhost|27099", trick: "route-protocol"), "")?.contains("sends the login on to"))
+}
+
+// ================================================================ a partner
+
+fn test_the_failover_partner() -> ! {
+  let p = start(Rules(partner: "db2,1500"))?
+  let db = sqlserver.connect("Server=localhost,27098;Failover Partner='localhost,{p.port}';{ACCOUNT}")?
+  assert_eq(db.partner(), "db2,1500")
+  db.close()
+
+  // It's there, and its copy of the database isn't the one in use.
+  let both = why(sqlserver.connect("Server=localhost,{p.port};Failover Partner='localhost,27098';User ID=app;Password='p@ss;w0rd é';Database=missing;Certificate=tests/data/ca.pem"))
+  assert(both.contains("[4060]"))
+  assert(both.contains("and its failover partner"))
+
+  // Any other failure is the answer.
+  assert(not why(sqlserver.connect("Server=localhost,{p.port};Failover Partner='localhost,27098';User ID=app;Password=wrong;Certificate=tests/data/ca.pem")).contains("partner"))
+  assert_eq(why(sqlserver.connect("Server=localhost,{p.port};Failover Partner='localhost,27098';{ACCOUNT}")), "it worked")
+  p.stop()
+}
+
+// ================================================================ several addresses
+
+fn test_all_the_addresses_at_once() -> ! {
+  let p = start(Rules())?
+  let cfg = sqlserver.settings("Server=localhost,{p.port};{ACCOUNT}")?.with_addresses(fn(_h) => ["::1", "127.0.0.1", "127.0.0.1"])
+  cfg.open()?.close()
+  let one = sqlserver.settings("Server=localhost,{p.port};multi_subnet_failover=no;{ACCOUNT}")?.with_addresses(fn(_h) {
+    assert(false)
+    []
+  })
+  one.open()?.close()
+  p.stop()
+}
+
+// ================================================================ the SQL Browser
+
+// Answers each question on `port` with these bytes, one after the other.
+private fn browser(port: Int, answers: List[Bytes], heard: Channel[String]) {
+  let u = net.udp_on("127.0.0.1", port) catch _ { return }
+  heard.send("ready")
+  for a in answers {
+    match u.receive_within(5000) catch _ { none } {
+      some(q) -> {
+        heard.send(q.data.hex())
+        u.send(q.from, a) catch _ {}
+      }
+      none -> break
+    }
+  }
+  u.close()
+}
+
+private fn browser_says(text: String) -> Bytes {
+  octets([5, text.len() % 256, text.len() / 256]) + text.to_bytes()
+}
+
+fn test_the_port_of_an_instance() -> ! {
+  let heard: Channel[String] = channel(10)
+  let good = "ServerName;DB;InstanceName;SHOP;IsClustered;No;Version;16.0.1000.6;np;\\\\DB\\pipe\\x;tcp;49172;;"
+  let port = 27061
+  spawn browser(port, [
+    // Lies first: another instance, a wrong length, no port, a port that can't be.
+    browser_says(good.replace("SHOP", "OTHER")),
+    octets([5, 1, 0]) + good.to_bytes(),
+    browser_says(good),
+  ], heard)
+  let _ = heard.receive()
+  assert_eq(port_from("127.0.0.1", port, "shop", false, 3000, time.now_ms() + 5000)?, 49172)
+  // MC-SQLR: 4, the name, and a zero.
+  assert_eq(heard.receive() ?? "", "0473686f7000")
+}
+
+fn test_answers_of_a_browser_that_lies() {
+  let say = fn(text: String) -> Int => port_in(browser_says(text), "SHOP") ?? -1
+  assert_eq(say("ServerName;DB;InstanceName;shop;tcp;1500;;"), 1500)
+  assert_eq(say("ServerName;DB;InstanceName;SHOP;tcp;99999;;"), -1)
+  assert_eq(say("ServerName;DB;InstanceName;SHOP;tcp;-5;;"), -1)
+  assert_eq(say("ServerName;DB;InstanceName;SHOP;tcp;evil.example.com;;"), -1)
+  assert_eq(say("ServerName;DB;InstanceName;OTHER;tcp;1500;;"), -1)
+  assert_eq(say("ServerName;DB;tcp;1500;;"), -1)
+  assert_eq(say(""), -1)
+  assert_eq(say(";;;;"), -1)
+  // The next instance's port isn't this one's.
+  assert_eq(say("ServerName;DB;InstanceName;SHOP;;ServerName;DB;InstanceName;OTHER;tcp;1500;;"), -1)
+  assert_eq(port_in(browser_says("x".repeat(1100)), "SHOP") ?? -1, -1)
+  assert_eq(admin_port(unhex("0506000199 05".replace(" ", ""))) ?? -1, 1433)
+  assert_eq(admin_port(unhex("050600010000")) ?? -1, -1)
+  assert_eq(admin_port(unhex("05060001")) ?? -1, -1)
+}
+
+fn test_a_browser_that_says_nothing() {
+  let quiet: Int! = port_from("127.0.0.1", 27099, "SHOP", false, 300, time.now_ms() + 1000)
+  match quiet {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("gave no port for the instance SHOP"))
+  }
+  let nowhere: Int! = port_from("no such host", 27099, "", true, 300, time.now_ms() + 1000)
+  match nowhere {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("can't be reached"))
+  }
+  let all: List[sqlserver.Instance]! = instances_from("127.0.0.1", 27099, 200)
+  match all {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("didn't answer"))
+  }
+  let lost: List[sqlserver.Instance]! = instances_from("no such host", 27099, 200)
+  match lost {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("can't be reached"))
+  }
+}
+
+fn test_the_port_for_administrators() -> ! {
+  let heard: Channel[String] = channel(10)
+  spawn browser(27062, [unhex("050600019a05")], heard)
+  let _ = heard.receive()
+  assert_eq(port_from("127.0.0.1", 27062, "SHOP", true, 3000, time.now_ms() + 5000)?, 1434)
+  assert_eq(heard.receive() ?? "", "0f0153484f5000")
+}
+
+fn test_the_list_of_instances() -> ! {
+  let heard: Channel[String] = channel(10)
+  spawn browser(27063, [
+    browser_says("ServerName;DB;InstanceName;SHOP;IsClustered;No;Version;16.0.1000.6;tcp;49172;;ServerName;DB;InstanceName;OLD;IsClustered;No;Version;15.0.2000.5;np;x;;"),
+    octets([5, 9, 9, 1]),
+  ], heard)
+  let _ = heard.receive()
+  let all = instances_from("127.0.0.1", 27063, 3000)?
+  assert_eq(all.len(), 2)
+  assert_eq("{all[0].server} {all[0].name} {all[0].version} {all[0].port}", "DB SHOP 16.0.1000.6 49172")
+  assert_eq(all[1].port, 0)
+  let bad: List[sqlserver.Instance]! = instances_from("127.0.0.1", 27063, 3000)
+  match bad {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("isn't right"))
+  }
+}
+
+// An instance whose browser doesn't answer, through the whole way.
+fn test_an_instance_without_its_browser() {
+  assert(why(sqlserver.connect("Server=localhost\\SHOP;browser_timeout=1;{ACCOUNT}")).contains("SQL Browser"))
+}
