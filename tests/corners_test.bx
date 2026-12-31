@@ -633,25 +633,32 @@ fn without_marks(s: String) -> String {
 fn test_whether_something_waits() -> ! {
   let door = net.listen_on("127.0.0.1", 0)?
   let near = net.connect("127.0.0.1", door.port)?
-  match door.accept() {
-    none -> assert(false)
-    some(far) -> {
-      var old = OldTls(far, true)
-      let quiet = old.waiting()
-      assert(not quiet)
-      near.write_bytes(octets([1]))
-      var came = false
-      for _ in 0..1000 {
-        came = old.waiting()
-        if came {
-          break
-        }
-        time.sleep(5)
-      }
-      assert(came)
-      far.close()
+  let far = door.accept() ?? panic("nobody came")
+  var old = OldTls(far, true)
+  let quiet = old.waiting()
+  assert(not quiet)
+
+  near.write_bytes(octets([1, 2]))
+  for _ in 0..1000 {
+    let came = old.waiting()
+    if came {
+      break
     }
+    time.sleep(5)
   }
+  assert_eq(old.raw.hex(), "0102")
+
+  // The other side leaves: this one closes too, and nothing more is there.
   near.close()
+  var left = false
+  for _ in 0..1000 {
+    left = old.waiting()
+    if left {
+      break
+    }
+    time.sleep(5)
+  }
+  assert(left)
+  assert_eq(old.raw.hex(), "0102")
   door.close_listener()
 }
