@@ -1,0 +1,254 @@
+/*
+  An open connection (or a pool, which is one too): `connect`, and the ways to run SQL:
+  query, one, exec, insert and run. The rest of what a connection does is in the files
+  imported here, one for each topic: importing them makes their functions a part of
+  every Conn.
+*/
+
+import shared
+import time
+import connection.addresses.{parse_url}
+import connection.links.{Link}
+import connection.settings.{Config}
+import connection.tracing.{Tracer}
+import pool.lending.{lent_out}
+import pool.pooling.{Ask}
+import queries.answers.{Outcome}
+import queries.{asking, bulk, calling, cancelling, scripts, statements, streaming, transactions}
+import queries.locks
+import queries.notices.{Notice}
+import rows.blocks.{Block}
+import rows.clocks.{pad}
+import rows.rows.{Row}
+import rows.values.{Value, blob, integer, null_value, real, text, values_of}
+
+// What the server said about itself at the login.
+type Server {
+  program: String
+  version: String
+  database: String
+  collation: Bytes
+  packet_size: Int
+
+  // The other server of a mirrored database.
+  partner: String
+}
+
+// What changes while a connection is used: every copy of it sees the same.
+type Live {
+  // The transaction's number on the server; 0 outside one.
+  transaction: shared.Number
+
+  // What it's doing: see queries/asking.bx.
+  busy: shared.Number
+
+  // 1: the next message tells the server to clean the session first.
+  reset: shared.Number
+
+  // When it was opened (time.now_ms()).
+  since: Int
+}
+
+// An open connection to a database.
+type Conn {
+  link: Link
+  cfg: Config
+  server: Server
+  live: Live
+
+  // What never comes out in a message.
+  #[Sensitive]
+  secrets: List[String] = []
+
+  // Lent by a pool: its number there, and the pool's mailbox to give it back to.
+  lent: Int = -1
+  home: Channel[Ask]? = none
+
+  // It was resting in the pool, and may have died there: see `borrow`.
+  rested: Bool = false
+
+  // Who hears about each statement (see `traced`), and of a change in what a query
+  // read (see `notified`).
+  tracer: Tracer? = none
+  notice: Notice? = none
+
+  // The server's version, as it says it: "16.0.4135".
+  fn server_version(self) -> String {
+    self.server.version
+  }
+
+  // The other server of a mirrored database, as this one says it; "" when there is
+  // none. Put it in the address as failover_partner.
+  fn partner(self) -> String {
+    self.server.partner
+  }
+
+  // Whether what travels is inside TLS.
+  fn encrypted(self) -> Bool {
+    self.link.encrypted() or self.cfg.encrypt.text() == "strict" or self.cfg.encrypt.text() == "yes"
+  }
+
+  // A copy of the connection that waits at most `ms` milliseconds for each answer (0: as
+  // long as it takes). Past it, the server is told to stop the statement, and the call
+  // fails with Unavailable.
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.cfg.query_timeout = ms > 0 ? ms : 0
+    c
+  }
+
+  // Closes the connection. Closing a pool closes every connection it holds; closing one
+  // borrowed from a pool gives it back instead (see `acquire`).
+  fn close(self) {
+    match self.home {
+      some(box) -> lent_out(self, box)
+      none -> {
+        match self.link {
+          Pooled(box) -> box.send(pooling.Shut)
+          _ -> self.link.shut()
+        }
+      }
+    }
+  }
+
+  // ================================================================ asking
+
+  // Runs one statement with its values and gives its rows: `{value}` in the SQL, or each
+  // `?` with a list of texts (none is NULL).
+  @sql(sql)
+  @values(values, sqlite, query_with)
+  @fills(blocks)
+  fn query(self, sql: String, values: List[String?]) -> List[Row]! {
+    self.ran(sql, values_of(values))?.rows()
+  }
+
+  // The same with values that have types: `sqlserver.guid(...)`, `sqlserver.date(...)`.
+  @sql(sql)
+  @fills(blocks_with)
+  fn query_with(self, sql: String, values: List[Value]) -> List[Row]! {
+    self.ran(sql, values)?.rows()
+  }
+
+  // Runs one statement and gives its only row: NotFound when it gives none, Conflict when
+  // it gives more than one.
+  @sql(sql)
+  @values(values, sqlite, one_with)
+  @fills(one_block)
+  fn one(self, sql: String, values: List[String?]) -> Row! {
+    self.ran(sql, values_of(values))?.only()?.rows()[0]
+  }
+
+  @sql(sql)
+  @fills(one_block_with)
+  fn one_with(self, sql: String, values: List[Value]) -> Row! {
+    self.ran(sql, values)?.only()?.rows()[0]
+  }
+
+  // The rows of `query` and of `one` as the server sent them, for the code that fills a
+  // type of yours (`let users: List[User] = db.query(...)`).
+  @sql(sql)
+  fn blocks(self, sql: String, values: List[String?]) -> List[Block]! {
+    self.ran(sql, values_of(values))?.blocks()
+  }
+
+  @sql(sql)
+  fn blocks_with(self, sql: String, values: List[Value]) -> List[Block]! {
+    self.ran(sql, values)?.blocks()
+  }
+
+  @sql(sql)
+  fn one_block(self, sql: String, values: List[String?]) -> List[Block]! {
+    self.ran(sql, values_of(values))?.only()?.blocks()
+  }
+
+  @sql(sql)
+  fn one_block_with(self, sql: String, values: List[Value]) -> List[Block]! {
+    self.ran(sql, values)?.only()?.blocks()
+  }
+
+  // Runs a statement with its values and gives how many rows it changed (inserted,
+  // updated or deleted; of all its statements, when there are several).
+  @sql(sql)
+  @values(values, sqlite, exec_with)
+  fn exec(self, sql: String, values: List[String?]) -> Int! {
+    self.ran(sql, values_of(values))?.affected
+  }
+
+  @sql(sql)
+  fn exec_with(self, sql: String, values: List[Value]) -> Int! {
+    self.ran(sql, values)?.affected
+  }
+
+  // Runs an INSERT and gives the number that its identity column made (0 for a table
+  // without one): `scope_identity()`, so one that a trigger made isn't taken for it.
+  @sql(sql)
+  @values(values, sqlite, insert_with)
+  fn insert(self, sql: String, values: List[String?]) -> Int! {
+    self.inserted(sql, values_of(values))
+  }
+
+  @sql(sql)
+  fn insert_with(self, sql: String, values: List[Value]) -> Int! {
+    self.inserted(sql, values)
+  }
+
+  // Every result of SQL that gives several (`select ...; select ...`), in order.
+  @sql(sql)
+  @values(values, sqlite, results_with)
+  fn results(self, sql: String, values: List[String?]) -> Outcome! {
+    self.ran(sql, values_of(values))
+  }
+
+  @sql(sql)
+  fn results_with(self, sql: String, values: List[Value]) -> Outcome! {
+    self.ran(sql, values)
+  }
+
+  /*
+    Runs SQL without values, one statement or several (settings, a table made), and gives
+    how many rows it changed. Never put values in this SQL: use query or exec, which send
+    them apart.
+  */
+  @sql(sql)
+  fn run(self, sql: String) -> Int! {
+    self.ran(sql, [])?.affected
+  }
+
+  // Asks the server whether it's there.
+  fn ping(self) -> ! {
+    self.run("select 1")?
+  }
+}
+
+/*
+  Connects to the server at `url`:
+
+    sqlserver://user:password@host:1433/?database=shop
+    Server=tcp:host,1433;Database=shop;User ID=app;Password=...
+
+  over TLS, with the server's certificate checked.
+*/
+fn connect(url: String) -> Conn! {
+  parse_url(url)?.open()
+}
+
+// An address as settings, to add what an address can't say (`with_token`,
+// `with_messages`), and then `.open()` or `.pool(10)`.
+fn settings(url: String) -> Config! {
+  parse_url(url)
+}
+
+// ================================================================ values
+
+// This one is in Conn's own file because the compiler looks for it there: `where day =
+// {day}` in a query becomes a call to it.
+
+// A moment as SQL Server reads it in any language and in any type of column, in UTC. As
+// many digits after the second as `datetime` takes, unless there are more.
+fn time_text(t: time.Time) -> String {
+  let u = t.utc()
+  let ns = u.nanosecond()
+  let digits = ns == 0 ? 0 : (ns % 1_000_000 == 0 ? 3 : 7)
+  let whole = u.format("YYYY-MM-DDTHH:mm:ss")
+  digits == 0 ? whole : "{whole}.{pad(ns, 9).slice(0, digits)}"
+}

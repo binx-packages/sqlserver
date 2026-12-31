@@ -1,0 +1,273 @@
+/*
+  The messages that ask: SQL as it is, SQL with values, and a procedure's call.
+*/
+
+import connection.connections.{Conn}
+import connection.writing.{Writer, units}
+import queries.names.{identifiers, parts_of}
+import rows.kinds.{Kind}
+import rows.values.{Table, Value, column_kind, declared, kind_of, table_of, text}
+
+// Procedures of the server that have a number.
+let EXECUTESQL = 10
+let EXECUTE = 12
+let PREPEXEC = 13
+let UNPREPARE = 15
+
+// The most values of one statement.
+let MOST_VALUES = 2100
+
+/*
+  What comes before every question: which transaction it's in; and who hears when what a
+  query read changes, for one with a notification.
+*/
+fn headers(w: Writer, conn: Conn) -> Writer {
+  var out = w
+  let start = out.len()
+  out.int32(0)
+  out.int32(18)
+  out.int16(2)
+  out.int64(conn.live.transaction.get())
+  out.int32(1)
+
+  match conn.notice {
+    none -> {}
+    some(n) -> {
+      let size = 2 * (units(n.id) + units(n.options))
+      out.int32(4 + 2 + 2 + 2 + size + 4)
+      out.int16(1)
+      out.int16(2 * units(n.id))
+      out.text(n.id)
+      out.int16(2 * units(n.options))
+      out.text(n.options)
+      out.int32(1000 * n.seconds)
+    }
+  }
+
+  out.fill32(start, out.len() - start)
+  out
+}
+
+@sql(sql)
+fn batch(conn: Conn, sql: String) -> Bytes! {
+  var w = headers(Writer(), conn)
+  w.text(sql)
+  w.done()
+}
+
+// ================================================================ SQL with values
+
+@sql(sql)
+fn question(conn: Conn, sql: String, values: List[Value]) -> Bytes! {
+  let m = marked(sql)
+  let named = with_names(m.count, values)?
+  var w = headers(Writer(), conn)
+  w.int16(65535)
+  w.int16(EXECUTESQL)
+  w.int16(0)
+  w.parameter(text(m.sql), "", conn)?
+  w.parameter(text(declarations(conn, named)?), "", conn)?
+  for v in named {
+    w.parameter(v, v.name, conn)?
+  }
+  w.done()
+}
+
+// "@p1 nvarchar(4000),@p2 bigint".
+fn declarations(conn: Conn, values: List[Value]) -> String! {
+  var out: List[String] = []
+  for v in values {
+    let how = match table_of(v) {
+      some(t) -> "{identifiers(parts_of(t.name)?)?} readonly"
+      none -> declared(kind_of(v, conn.server.collation)) + (v.output ? " output" : "")
+    }
+    out.push("@{v.name} {how}")
+  }
+  out.join(",")
+}
+
+// SQL with names where it had ?, and how many it had.
+type Marked {
+  sql: String
+  count: Int
+}
+
+/*
+  Each `?` of the SQL becomes @p1, @p2...: not those inside a text, a quoted name or a
+  comment. SQL without any keeps its own names: the values' (`named`), or @p1, @p2.
+*/
+@sql(sql)
+fn marked(sql: String) -> Marked {
+  var out: List[Byte] = []
+  var count = 0
+  var at = 0
+  let n = sql.len()
+
+  while at < n {
+    let c = sql.byte(at)
+    let next = at + 1 < n ? sql.byte(at + 1) : 0
+    if c == 63 {
+      count += 1
+      out.append("@p{count}".to_bytes())
+      at += 1
+      continue
+    }
+    let end = if c == 39 or c == 34 {
+      after_quote(sql, at + 1, c)
+    } else if c == 91 {
+      after_quote(sql, at + 1, 93)
+    } else if c == 45 and next == 45 {
+      sql.find("\n", at) ?? n
+    } else if c == 47 and next == 42 {
+      after_comment(sql, at + 2)
+    } else {
+      at + 1
+    }
+    if end == at + 1 {
+      out.push(c)
+    } else {
+      out.append(sql.slice(at, end).to_bytes())
+    }
+    at = end
+  }
+
+  Marked(count == 0 ? sql : out.to_bytes().to_string_lossy(), count)
+}
+
+// The values with the names that they have in the SQL.
+fn with_names(count: Int, values: List[Value]) -> List[Value]! {
+  if values.len() > MOST_VALUES {
+    return Invalid("sqlserver: a statement takes {MOST_VALUES} values at most, got {values.len()}: send them as a table (sqlserver.table), or with bulk")
+  }
+  if count > 0 and count != values.len() {
+    return Invalid("sqlserver: this statement takes {count} values, got {values.len()}")
+  }
+
+  var given: List[Value] = []
+  for i, v in values {
+    if v.name == "" {
+      given.push(v.named("p{i + 1}"))
+    } else if count > 0 {
+      return Invalid("sqlserver: values with names go with SQL that has the names (@city), not with ?")
+    } else if not is_plain(v.name) {
+      return Invalid("sqlserver: a value's name has only letters, digits and _")
+    } else {
+      given.push(v)
+    }
+  }
+  given
+}
+
+// After the sign that closes: written twice, it's a part of the text.
+private fn after_quote(sql: String, from: Int, close: Int) -> Int {
+  var at = from
+  while at < sql.len() {
+    if sql.byte(at) == close {
+      if at + 1 >= sql.len() or sql.byte(at + 1) != close {
+        return at + 1
+      }
+      at += 1
+    }
+    at += 1
+  }
+  sql.len()
+}
+
+// Comments can have others inside.
+private fn after_comment(sql: String, from: Int) -> Int {
+  var at = from
+  var deep = 1
+  while at + 1 < sql.len() {
+    if sql.byte(at) == 42 and sql.byte(at + 1) == 47 {
+      deep -= 1
+      at += 2
+      if deep == 0 {
+        return at
+      }
+    } else if sql.byte(at) == 47 and sql.byte(at + 1) == 42 {
+      deep += 1
+      at += 2
+    } else {
+      at += 1
+    }
+  }
+  sql.len()
+}
+
+fn is_plain(name: String) -> Bool {
+  for i in 0..name.len() {
+    let c = name.byte(i)
+    if not ((c | 32) >= 97 and (c | 32) <= 122 or c >= 48 and c <= 57 or c == 95) {
+      return false
+    }
+  }
+  name.len() > 0 and name.len() < 128
+}
+
+// ================================================================ one parameter
+
+extend Writer {
+  // A parameter of a procedure: its name ("" for the next one), whether it brings an
+  // answer, its type and its value.
+  var fn parameter(self, v: Value, name: String, conn: Conn) -> ! {
+    self.short_text(name == "" ? "" : "@{name}")
+    self.byte(v.output ? 1 : 0)
+    match table_of(v) {
+      some(t) -> self.table(t, conn)?
+      none -> {
+        let k = kind_of(v, conn.server.collation)
+        self.kind(k)
+        self.value(v, k)?
+      }
+    }
+  }
+
+  // Rows as a parameter: the name of the table's type, its columns, and them.
+  private var fn table(self, t: Table, conn: Conn) -> ! {
+    let parts = parts_of(t.name)?
+    if parts.len() > 2 {
+      return Invalid("sqlserver: a table's type is written with its schema at most: dbo.Ids")
+    }
+    self.byte(0xF3)
+    self.byte(0)
+    self.short_text(parts.len() == 2 ? parts[0] : "")
+    self.short_text(parts[parts.len() - 1])
+
+    // No rows: no columns either.
+    if t.rows.len() == 0 {
+      self.int16(65535)
+      self.byte(0)
+      self.byte(0)
+      return
+    }
+
+    let width = t.rows[0].len()
+    self.int16(width)
+    var kinds: List[Kind] = []
+    for c in 0..width {
+      var column: List[Value] = []
+      for row in t.rows {
+        if row.len() != width {
+          return Invalid("sqlserver: the rows of a table have the same number of values: {width}, and one has {row.len()}")
+        }
+        column.push(row[c])
+      }
+      let k = column_kind(column, conn.server.collation)?
+      kinds.push(k)
+      self.int32(0)
+      // It can be NULL.
+      self.int16(1)
+      self.kind(k)
+      self.byte(0)
+    }
+    self.byte(0)
+
+    for row in t.rows {
+      self.byte(1)
+      for i, value in row {
+        self.value(value, kinds[i])?
+      }
+    }
+    self.byte(0)
+  }
+}

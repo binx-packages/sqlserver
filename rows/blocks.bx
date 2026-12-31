@@ -1,0 +1,159 @@
+/*
+  Many rows as the server sent them, for the code that fills a type of yours.
+*/
+
+import math
+import time
+import connection.reading.{text16}
+import rows.cells.{Cell, shown, variant}
+import rows.columns.{Columns}
+import rows.spots.{joined}
+
+/*
+  Many rows in the form the server sent them (`let users: List[User] =
+  db.query(...)`): nothing is made for a row, or for a value that isn't read. A value
+  is read by its spot (where it is) and its column.
+*/
+type Block {
+  cols: Columns
+
+  // What came from the server, and where each value starts in it, one row after
+  // the other: -1 for NULL.
+  data: Bytes
+  at: List[Int]
+
+  // How many rows.
+  fn size(self) -> Int {
+    self.cols.count == 0 ? 0 : self.at.len() / self.cols.count
+  }
+
+  // Where the column `name` is; -1 when there is none.
+  fn place(self, name: String) -> Int {
+    self.cols.place(name)
+  }
+
+  // Where a value is; -1 when it's empty (NULL).
+  @inline
+  fn spot(self, row: Int, column: Int) -> Int {
+    self.at[row * self.cols.count + column]
+  }
+
+  // How every value of a column can be read: 1 with int_now, 2 with bool_now,
+  // 4 with float_now; 0 for no such way.
+  fn direct(self, column: Int) -> Int {
+    match self.cols.code(column) {
+      0x26 -> 1
+      0x68 -> 2
+      0x6D -> 4
+      _ -> 0
+    }
+  }
+
+  fn int_now(self, spot: Int, column: Int) -> Int {
+    match self.cols.size(column) {
+      4 -> self.data.int32_le(spot)
+      8 -> self.data.int64_le(spot)
+      2 -> self.data.int16_le(spot)
+      _ -> self.data.byte(spot)
+    }
+  }
+
+  fn bool_now(self, spot: Int, _column: Int) -> Bool {
+    self.data.byte(spot) != 0
+  }
+
+  fn float_now(self, spot: Int, column: Int) -> Float {
+    self.cols.size(column) == 4 ? math.float32_from_bits(self.data.uint32_le(spot)) : math.float_from_bits(self.data.int64_le(spot))
+  }
+
+  // The value at a spot, whatever way its length is written.
+  fn cell(self, spot: Int, column: Int) -> Cell {
+    let c = self.cols
+    let code = c.code(column)
+    match c.shape(column) {
+      0 -> Cell(code, self.data, spot, c.size(column), c.scale(column))
+      1 -> Cell(code, self.data, spot, self.data.byte(spot - 1), c.scale(column))
+      2 -> Cell(code, self.data, spot, self.data.uint16_le(spot - 2), 0, c.page(column))
+      3 -> {
+        let whole = joined(self.data, spot)
+        Cell(code, whole, 0, whole.len(), 0, c.page(column))
+      }
+      4 -> variant(self.data, spot, self.data.uint32_le(spot - 4))
+      _ -> Cell(code, self.data, spot, self.data.uint32_le(spot - 4), 0, c.page(column))
+    }
+  }
+
+  // The value of a spot as each type: none when it isn't one.
+  fn string_at(self, spot: Int, column: Int) -> String? {
+    // Most often: nvarchar.
+    if self.cols.code(column) == 0xE7 and self.cols.shape(column) == 2 {
+      return text16(self.data, spot, spot + self.data.uint16_le(spot - 2))
+    }
+    self.cell(spot, column).text()
+  }
+
+  fn int_at(self, spot: Int, column: Int) -> Int? {
+    whole(self.string_at(spot, column) ?? "")
+  }
+
+  fn float_at(self, spot: Int, column: Int) -> Float? {
+    (self.string_at(spot, column) ?? "").to_float()
+  }
+
+  fn decimal_at(self, spot: Int, column: Int) -> Decimal? {
+    (self.string_at(spot, column) ?? "").to_decimal()
+  }
+
+  fn bool_at(self, spot: Int, column: Int) -> Bool? {
+    match self.string_at(spot, column) ?? "" {
+      "1", "true" -> true
+      "0", "false" -> false
+      _ -> none
+    }
+  }
+
+  // Bytes as they are; a column of something else as its text.
+  fn bytes_at(self, spot: Int, column: Int) -> Bytes? {
+    self.cell(spot, column).raw()
+  }
+
+  fn time_at(self, spot: Int, column: Int) -> time.Time? {
+    self.cell(spot, column).moment()
+  }
+
+  // JSON text, for a list, a Map or a type of yours.
+  fn json_at(self, spot: Int, column: Int) -> String? {
+    self.string_at(spot, column)
+  }
+
+  // Why a value can't fill `field`. It doesn't say what the value is: messages
+  // end up in logs, and it could be a password.
+  fn refused(self, spot: Int, column: Int, field: String, want: String) -> ! {
+    let name = shown(self.cols.name(column))
+    if spot < 0 {
+      return Failed("sqlserver: column {name} is empty (NULL) in a row, and {field} must have a value")
+    }
+    return Failed("sqlserver: column {name} holds {self.cols.type_name(column)} that can't be read as {want}, for {field}")
+  }
+
+  fn missing(self, name: String, field: String) -> ! {
+    return Failed("sqlserver: the query gives no column {shown(name)}, which {field} needs (it gives {self.cols.names().map(fn(n) => shown(n)).join(", ")})")
+  }
+
+  // The names of the columns, in order.
+  fn columns_of(self) -> List[String] {
+    self.cols.names()
+  }
+}
+
+// A number whose digits after the point are all zeros is whole: a `sum` of
+// decimal(10, 0), or money. No other is.
+private fn whole(text: String) -> Int? {
+  let point = text.find(".") ?? text.len()
+  for i in point + 1..text.len() {
+    if text.byte(i) != 48 {
+      return none
+    }
+  }
+  text.slice(0, point).to_int()
+}

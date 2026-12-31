@@ -1,0 +1,101 @@
+/*
+  Names of tables and columns for SQL, quoted.
+*/
+
+import rows.cells.{shown}
+
+/*
+  A name (a table, a column) quoted for SQL Server: `[name]`, with ] written twice. For
+  names that come from outside the program; values never go in SQL. A name that SQL Server
+  can't have is refused: empty, longer than 128 letters, or with control characters.
+  Inside `[...]` a dot is a part of the name: for `dbo.orders`, use `identifiers`.
+*/
+@trusted(sql)
+fn identifier(name: String) -> String! {
+  let b = name.to_bytes()
+  var letters = 0
+  for i in 0..b.len() {
+    let c = b.byte(i)
+    // C1 controls are 0xC2 and 0x80 to 0x9F.
+    if c < 32 or c == 127 or c == 0xC2 and b.byte(i + 1) < 0xA0 {
+      return Invalid("sqlserver: a name can't have control characters")
+    }
+    letters += c & 0xC0 == 0x80 ? 0 : (c >= 0xF0 ? 2 : 1)
+  }
+  if letters == 0 or letters > 128 {
+    return Invalid("sqlserver: a name has from 1 to 128 letters, and {shown(name.slice(0, name.len() < 40 ? name.len() : 40))} has {letters}")
+  }
+  "[" + name.replace("]", "]]") + "]"
+}
+
+// Names inside one another, each quoted: identifiers(["dbo", "orders"]) is
+// [dbo].[orders]. Four at most: server, database, schema, name.
+@trusted(sql)
+fn identifiers(names: List[String]) -> String! {
+  if names.len() == 0 or names.len() > 4 {
+    return Invalid("sqlserver: a name has from 1 to 4 parts, not {names.len()}")
+  }
+  var out: List[String] = []
+  for n in names {
+    out.push(identifier(n)?)
+  }
+  out.join(".")
+}
+
+/*
+  The parts of a name as people write it: dbo.orders, [my schema].[a.b], "orders". What
+  isn't quoted has only letters, digits and _ @ # $.
+*/
+fn parts_of(name: String) -> List[String]! {
+  var out: List[String] = []
+  var at = 0
+
+  while true {
+    let open = at < name.len() ? name.byte(at) : 0
+    if open == 91 or open == 34 {
+      let close = open == 91 ? 93 : 34
+      var part: List[Byte] = []
+      at += 1
+      while true {
+        if at >= name.len() {
+          return Invalid("sqlserver: a quoted name never ends")
+        }
+        if name.byte(at) == close {
+          if at + 1 >= name.len() or name.byte(at + 1) != close {
+            break
+          }
+          at += 1
+        }
+        part.push(name.byte(at))
+        at += 1
+      }
+      at += 1
+      out.push(part.to_bytes().to_string() ?? "")
+    } else {
+      let from = at
+      while at < name.len() and name.byte(at) != 46 {
+        let c = name.byte(at)
+        let plain = (c | 32) >= 97 and (c | 32) <= 122 or c >= 48 and c <= 57 or c == 95 or c == 64 or c == 35 or c == 36 or c >= 128
+        if not plain {
+          return Invalid("sqlserver: a name with other signs than letters, digits and _ goes in brackets: [my table]")
+        }
+        at += 1
+      }
+      out.push(name.slice(from, at))
+    }
+
+    if at >= name.len() {
+      return out
+    }
+    if name.byte(at) != 46 {
+      return Invalid("sqlserver: a dot goes between the parts of a name")
+    }
+    at += 1
+  }
+}
+
+// SQL that a function marked @sql took already, kept in a field since.
+@trusted(sql)
+fn from_the_program(sql: String) -> String {
+  sql
+}

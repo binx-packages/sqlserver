@@ -1,0 +1,182 @@
+/*
+  The columns of an answer: their names and types.
+*/
+
+import connection.reading.{Look}
+import connection.writing.{Writer}
+import rows.kinds.{Kind, Shape, IMAGE, OLD_NTEXT, OLD_TEXT, kind_name}
+
+/*
+  The columns, packed in one piece of memory, since every block of rows has a copy.
+  28 bytes for each: its type (1), how its lengths are written (1), its precision (1)
+  and scale (1), the size of every value (2), its code page (2), its flags (2), its
+  name's length (2) and place (4), the most a value can take (4), and its collation (5, and
+  3 empty). Then the names.
+*/
+type Columns {
+  count: Int = 0
+  data: Bytes = "".to_bytes()
+
+  @inline
+  fn code(self, i: Int) -> Int {
+    self.data.byte(28 * i)
+  }
+
+  @inline
+  fn shape(self, i: Int) -> Int {
+    self.data.byte(28 * i + 1)
+  }
+
+  fn precision(self, i: Int) -> Int {
+    self.data.byte(28 * i + 2)
+  }
+
+  fn scale(self, i: Int) -> Int {
+    self.data.byte(28 * i + 3)
+  }
+
+  @inline
+  fn size(self, i: Int) -> Int {
+    self.data.uint16_le(28 * i + 4)
+  }
+
+  fn page(self, i: Int) -> Int {
+    self.data.uint16_le(28 * i + 6)
+  }
+
+  fn flags(self, i: Int) -> Int {
+    self.data.uint16_le(28 * i + 8)
+  }
+
+  // A column that numbers its rows by itself, and one that's calculated.
+  fn identity(self, i: Int) -> Bool {
+    self.flags(i) & 16 != 0
+  }
+
+  fn computed(self, i: Int) -> Bool {
+    self.flags(i) & 32 != 0
+  }
+
+  fn most(self, i: Int) -> Int {
+    self.data.uint32_le(28 * i + 16)
+  }
+
+  // The column's type, whole.
+  fn kind(self, i: Int) -> Kind {
+    let shape = Shape.from("{self.shape(i)}") ?? kinds.Fixed
+    let collation = self.data.slice(28 * i + 20, 28 * i + 25)
+    Kind(self.code(i), shape, self.size(i), self.most(i), self.precision(i), self.scale(i), collation, self.page(i))
+  }
+
+  fn name(self, i: Int) -> String {
+    let at = self.data.uint32_le(28 * i + 12)
+    self.data.slice(at, at + self.data.uint16_le(28 * i + 10)).to_string_lossy()
+  }
+
+  fn names(self) -> List[String] {
+    var out: List[String] = []
+    for i in 0..self.count {
+      out.push(self.name(i))
+    }
+    out
+  }
+
+  // The column's type, as SQL calls it.
+  fn type_name(self, i: Int) -> String {
+    kind_name(self.code(i), self.most(i))
+  }
+
+  // Where the column `name` is; -1 when there is none. (The last one, when two
+  // have the same name.)
+  fn place(self, name: String) -> Int {
+    var at = self.count - 1
+    while at >= 0 {
+      if self.data.uint16_le(28 * at + 10) == name.len() and self.is_named(at, name) {
+        return at
+      }
+      at -= 1
+    }
+    -1
+  }
+
+  // Is `name`, as long as the name of column `i`, that name? Compared where it
+  // is: every query that fills a type looks for each of its columns.
+  private fn is_named(self, i: Int, name: String) -> Bool {
+    let from = self.data.uint32_le(28 * i + 12)
+    var k = 0
+    while k < name.len() and self.data.byte(from + k) == name.byte(k) {
+      k += 1
+    }
+    k == name.len()
+  }
+}
+
+// A column that isn't text has none.
+let NO_COLLATION = "\0\0\0\0\0"
+
+// One column before it's packed.
+type Column {
+  name: String
+  kind: Kind
+  flags: Int = 0
+}
+
+fn columns_of(list: List[Column]) -> Columns {
+  var head = Writer()
+  var names: List[Byte] = []
+
+  for c in list {
+    let name = c.name.to_bytes()
+    head.byte(c.kind.type)
+    head.byte(c.kind.shape.text().to_int() ?? 0)
+    head.byte(c.kind.precision)
+    head.byte(c.kind.scale)
+    head.int16(c.kind.size)
+    head.int16(c.kind.page)
+    head.int16(c.flags)
+    head.int16(name.len())
+    head.int32(28 * list.len() + names.len())
+    head.int32(c.kind.most)
+    head.bytes(c.kind.collation.len() == 5 ? c.kind.collation : NO_COLLATION.to_bytes())
+    head.bytes("\0\0\0".to_bytes())
+    names.append(name)
+  }
+
+  head.bytes(names.to_bytes())
+  Columns(list.len(), head.done())
+}
+
+extend Look {
+  // The columns that COLMETADATA describes, after its first byte. none when it
+  // makes no sense. (With `short` set it means nothing yet.)
+  var fn columns(self) -> List[Column]? {
+    let count = self.int16()
+    var out: List[Column] = []
+
+    // 65535: "you know them already", which this package never asks for.
+    if count == 65535 {
+      return out
+    }
+    for _ in 0..count {
+      if self.short {
+        break
+      }
+      self.skip(4)
+      let flags = self.int16()
+      let kind: Kind = match self.kind() {
+        some(k) -> k
+        none -> return none
+      }
+      // The old large types say which table they're from.
+      if kind.type == OLD_TEXT or kind.type == OLD_NTEXT or kind.type == IMAGE {
+        let parts = self.byte()
+        for _ in 0..parts {
+          let _ = self.long_text()
+        }
+      }
+      let name = self.short_text()
+      out.push(Column(name, kind, flags))
+    }
+    out
+  }
+}

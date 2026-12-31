@@ -1,0 +1,308 @@
+/*
+  TLS inside SQL Server's packets. Until TDS 8.0 the two sides agree on TLS in the
+  middle of a conversation, with each message of the handshake in a packet of SQL
+  Server's; after it, the packets go inside TLS as they are.
+
+  BinX speaks TLS over a socket. So the handshake goes over a socket of this
+  computer's to a process that puts it in packets, and takes the server's out of them:
+
+    TLS  <->  a socket of 127.0.0.1  <->  the process here  <->  the server
+
+  Only what TLS already closed passes there: whoever could read that socket would see
+  what anyone on the network does.
+*/
+
+import crypto
+import net
+import process
+import shared
+import tls
+import connection.deadlines.{left_until}
+import connection.packets.{PRELOGIN, packet}
+
+// What a TLS record is, by its first byte.
+let CHANGE = 0x14
+let ALERT = 0x15
+let HANDSHAKE = 0x16
+let DATA = 0x17
+
+// A handshake's message in a packet: the most of it, and what a server's first packets
+// may carry.
+let HANDSHAKE_PACKET = 4096
+let MOST_HANDSHAKE = 1_048_576
+
+type Tunnel {
+  c: tls.Conn
+
+  // The end of it on this computer, and the server's socket.
+  far: net.Conn
+  tcp: net.Conn
+  up: Process
+  down: Process
+}
+
+/*
+  TLS with the server behind `tcp`, whose handshake travels in packets. `name` is who
+  the certificate must be for.
+*/
+fn open_tunnel(tcp: net.Conn, name: String, client: tls.Client, deadline: Int) -> Tunnel! {
+  let ends = both_ends(deadline) catch e {
+    tcp.close()
+    return e
+  }
+
+  // Set when the server chose TLS 1.3, where the handshake ends in another way.
+  let newer = shared.number(0)
+  let _ = ends.far.keep()
+  let _ = tcp.keep()
+  let up = spawn send_up(ends.far, tcp, newer)
+  let down = spawn bring_down(tcp, ends.far, newer)
+
+  let c = tls.upgrade_using(ends.near, name, client, deadline) catch e {
+    ends.far.close()
+    tcp.close()
+    return e
+  }
+  Tunnel(c, ends.far, tcp, up, down)
+}
+
+/*
+  One message inside TLS, and nothing after it: the login, when only it is encrypted.
+  What TLS made of it goes to the server from here, and the tunnel ends.
+*/
+fn send_only(t: Tunnel, message: Bytes, deadline: Int) -> ! {
+  // Both sockets are this process's: ending the other two doesn't close them.
+  let kept = t.tcp.keep() and t.far.keep()
+  t.up.stop()
+  t.down.stop()
+  if not kept or not t.c.write_bytes_within(message, left_until(deadline))? {
+    return gone()
+  }
+
+  var record: List[Byte] = []
+  while record.len() < 5 or record.len() < 5 + record[3] * 256 + record[4] {
+    match t.far.read_bytes_within(left_until(deadline))? {
+      some(more) -> record.append(more)
+      // can't happen: the other end of this socket is `t.c`, which is open
+      none -> return gone()
+    }
+  }
+  let sent = t.tcp.write_bytes_within(record.to_bytes(), left_until(deadline))?
+  t.far.close()
+  t.c.close()
+  if not sent {
+    return gone()
+  }
+}
+
+private fn gone() -> Error {
+  Unavailable("sqlserver: the connection is closed", {"broken": "yes"})
+}
+
+// ================================================================ a socket to itself
+
+private type Ends {
+  near: net.Conn
+  far: net.Conn
+}
+
+/*
+  Two ends of a connection inside this computer. Another program here could connect to
+  it first: whoever does has to show 32 bytes that only this process knows.
+*/
+private fn both_ends(deadline: Int) -> Ends! {
+  let door = net.listen_on("127.0.0.1", 0)?
+  let secret = crypto.random_bytes(32)
+  let near = net.connect_within("127.0.0.1", door.port, left_until(deadline)) catch e {
+    door.close_listener()
+    return e
+  }
+  near.write_bytes(secret)
+
+  while true {
+    match door.accept() {
+      some(far) -> {
+        if shows(far, secret) {
+          door.close_listener()
+          return Ends(near, far)
+        }
+        far.close()
+      }
+      // can't happen: this process has it open, and nobody else can close it
+      none -> return gone()
+    }
+  }
+}
+
+fn shows(c: net.Conn, secret: Bytes) -> Bool {
+  var got: List[Byte] = []
+  while got.len() < secret.len() {
+    let more = c.read_bytes_within(1000) catch _ { return false }
+    match more {
+      some(b) -> got.append(b)
+      none -> return false
+    }
+  }
+  crypto.equal(got.to_bytes(), secret)
+}
+
+// ================================================================ the two directions
+
+/*
+  From here to the server. The handshake's records go in packets; the first one with
+  data ends it. In TLS 1.3 that one is still the handshake's, and the next aren't.
+*/
+private fn send_up(far: net.Conn, tcp: net.Conn, newer: shared.Number) {
+  var held: List[Byte] = []
+  var open = false
+
+  while not open {
+    match far.read_bytes() {
+      some(b) -> held.append(b)
+      none -> {
+        tcp.close()
+        return
+      }
+    }
+
+    // The records that are whole.
+    var at = 0
+    var ready: List[Byte] = []
+    let all = held.to_bytes()
+    while not open and all.len() - at >= 5 {
+      let end = at + 5 + all.uint16_be(at + 3)
+      if end > all.len() {
+        break
+      }
+      if all.byte(at) == DATA {
+        open = true
+        if newer.get() == 0 {
+          break
+        }
+      }
+      ready.append(all.slice(at, end))
+      at = end
+    }
+
+    if ready.len() > 0 and not tcp.write_bytes(in_packets(ready.to_bytes())) {
+      far.close()
+      return
+    }
+    held = all.slice(at, all.len()).to_list()
+  }
+
+  if held.len() > 0 and not tcp.write_bytes(held.to_bytes()) {
+    far.close()
+    return
+  }
+  pass(far, tcp)
+}
+
+fn in_packets(b: Bytes) -> Bytes {
+  let most = HANDSHAKE_PACKET - 8
+  var out: List[Byte] = []
+  var at = 0
+  var number = 1
+  while at < b.len() {
+    let end = b.len() - at > most ? at + most : b.len()
+    out.append(packet(PRELOGIN, end == b.len() ? 1 : 0, number, b.slice(at, end)))
+    at = end
+    number += 1
+  }
+  out.to_bytes()
+}
+
+/*
+  From the server to here: what its packets carry, until something that isn't a packet
+  comes: a record of TLS, and all the rest as it is.
+*/
+private fn bring_down(tcp: net.Conn, far: net.Conn, newer: shared.Number) {
+  var held: List[Byte] = []
+  var total = 0
+  var first = true
+
+  while true {
+    match tcp.read_bytes() {
+      some(b) -> held.append(b)
+      none -> {
+        far.close()
+        return
+      }
+    }
+
+    let all = held.to_bytes()
+    var at = 0
+    var ready: List[Byte] = []
+    var open = false
+    while at < all.len() {
+      let kind = all.byte(at)
+      if kind >= CHANGE and kind <= DATA {
+        open = true
+        break
+      }
+      if kind != PRELOGIN and kind != 4 {
+        // Nothing of either: the handshake fails.
+        far.close()
+        tcp.close()
+        return
+      }
+      if all.len() - at < 8 {
+        break
+      }
+      let size = all.uint16_be(at + 2)
+      if size < 8 or total + size > MOST_HANDSHAKE {
+        far.close()
+        tcp.close()
+        return
+      }
+      if all.len() - at < size {
+        break
+      }
+      ready.append(all.slice(at + 8, at + size))
+      total += size
+      at += size
+    }
+
+    if first and ready.len() > 0 {
+      // The server's first message has the version it chose in an extension.
+      let hello = ready.to_bytes()
+      match hello.find(TLS13.to_bytes()) {
+        some(_) -> newer.set(1)
+        none -> {}
+      }
+      first = false
+    }
+
+    held = all.slice(at, all.len()).to_list()
+    if open {
+      ready.append(held)
+    }
+    if ready.len() > 0 and not far.write_bytes(ready.to_bytes()) {
+      tcp.close()
+      return
+    }
+    if open {
+      pass(tcp, far)
+      return
+    }
+  }
+}
+
+// The extension that says TLS 1.3: its number, its length, and the version.
+let TLS13 = "\0\u{2b}\0\u{2}\u{3}\u{4}"
+
+// All that comes from one goes to the other, until one of them closes.
+private fn pass(from: net.Conn, to: net.Conn) {
+  while true {
+    match from.read_bytes() {
+      some(b) -> {
+        if not to.write_bytes(b) {
+          break
+        }
+      }
+      none -> break
+    }
+  }
+  from.close()
+  to.close()
+}

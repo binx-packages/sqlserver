@@ -1,0 +1,380 @@
+/*
+  Types, code pages, dates and numbers, without a server.
+*/
+
+import base64
+import sqlserver
+import time
+import connection.reading.{text16}
+import connection.tracing.{kind_text}
+import connection.server_errors.{Message, clean, hide, server_error}
+import connection.writing.{Writer, octets, units, utf16}
+import rows.cells.{Cell, digits, variant, with_point}
+import rows.clocks.{clock_text, date_text, moment_of}
+import rows.collations.{page_bytes, page_of, page_text}
+import rows.kinds.{Kind, Shape}
+import rows.values.{column_kind, declared, kind_of, null_of}
+import tests.pretend.{COLLATION, unhex}
+
+private fn wire(v: sqlserver.Value, k: Kind) -> String {
+  var w = Writer()
+  w.value(v, k) catch e { return e.message }
+  w.done().hex()
+}
+
+private fn own(v: sqlserver.Value) -> String {
+  wire(v, kind_of(v, COLLATION()))
+}
+
+fn test_text_in_utf16() {
+  let s = "aé雪🍁z"
+  assert_eq(utf16(s).hex(), "6100e900ea963cd841df7a00")
+  assert_eq(units(s), 6)
+  assert_eq(text16(utf16(s), 0, 12), s)
+  // Halves of a pair, alone.
+  assert_eq(text16(unhex("3cd86100"), 0, 4), "\u{fffd}a")
+  assert_eq(text16(unhex("41df"), 0, 2), "\u{fffd}")
+  assert_eq(text16(unhex("610062"), 0, 3), "a")
+  let long = "plain letters, many of them"
+  assert_eq(text16(utf16(long), 0, 2 * long.len()), long)
+}
+
+// The numbers come from Python's struct and datetime.
+fn test_values_on_the_wire() {
+  assert_eq(own(sqlserver.int32(-5)), "04fbffffff")
+  assert_eq(own(sqlserver.int16(-2)), "02feff")
+  assert_eq(own(sqlserver.tinyint(255)), "01ff")
+  assert_eq(own(sqlserver.integer(9223372036854775807)), "08ffffffffffffff7f")
+  assert_eq(own(sqlserver.bit(true)), "0101")
+  assert_eq(own(sqlserver.real(-2.25)), "0800000000000002c0")
+  assert_eq(own(sqlserver.money(1234.5678)), "08000000004e61bc00")
+  assert_eq(own(sqlserver.money(-922337203685477.5807)), "080000008001000000")
+  assert_eq(own(sqlserver.decimal(19.99)), "0501cf070000")
+  assert_eq(own(sqlserver.decimal(-1234567890123456789.0123456789)), "11001581396eb1c9be46321be42700000000")
+  assert_eq(own(sqlserver.guid("6F9619FF-8B86-D011-B42D-00C04FC964FF")), "10ff19966f868b11d0b42d00c04fc964ff")
+  assert_eq(own(sqlserver.guid("\{6f9619ff-8b86-d011-b42d-00c04fc964ff\}")), "10ff19966f868b11d0b42d00c04fc964ff")
+  assert_eq(own(sqlserver.varchar("café")), "0400636166e9")
+  assert_eq(own(sqlserver.blob(octets([0, 255]))), "020000ff")
+  assert_eq(own(sqlserver.text("")), "0000")
+  assert_eq(own(sqlserver.xml("<a/>")), "0800000000000000080000003c0061002f003e0000000000")
+  assert_eq(own(sqlserver.null_value()), "ffff")
+  assert_eq(own(null_of(values.Int32)), "00")
+  assert_eq(own(null_of(values.Xml)), "ffffffffffffffff")
+
+  let t = time.date_time(2026, 12, 31, 23, 59, 58).add_seconds(0)
+  let fine = time.utc_moment(t.unix() * 1_000_000_000 + 123_456_700)
+  assert_eq(own(sqlserver.date(fine)), "038c4a0b")
+  assert_eq(own(sqlserver.clock(fine)), "0587694b29c9")
+  assert_eq(own(sqlserver.datetime2(fine)), "0887694b29c98c4a0b")
+  assert_eq(own(sqlserver.moment(fine.with_offset(-18000))), "0a87694b29c98c4a0bd4fe")
+  let old = time.utc_moment(time.date_time(2026, 12, 31, 23, 59, 59).unix() * 1_000_000_000 + 997_000_000)
+  assert_eq(own(sqlserver.datetime(old)), "0831b50000ff818b01")
+  // Its last instant is the next day's first.
+  let last = time.utc_moment(old.unix() * 1_000_000_000 + 999_000_000)
+  assert_eq(own(sqlserver.datetime(last)), "0832b5000000000000")
+  let minute = Kind(kinds.DATETIMEN, kinds.Small, 4, 4)
+  assert_eq(wire(sqlserver.datetime(time.date_time(2026, 12, 31, 13, 45, 10)), minute), "0431b53903")
+}
+
+// A value that doesn't fit is refused here: the server would cut it, or fail later.
+fn test_values_that_do_not_fit() {
+  let cents = Kind(kinds.DECIMALN, kinds.Small, 0, 5, 9, 2)
+  assert(wire(sqlserver.decimal(1.005), cents).contains("round it first"))
+  assert_eq(wire(sqlserver.decimal(1.500), cents), "050196000000")
+  assert(wire(sqlserver.decimal(12345678.5), cents).contains("too many digits"))
+  assert(wire(sqlserver.text("x"), cents).contains("isn't a number"))
+  assert(own(sqlserver.tinyint(256)).contains("too large"))
+  assert(own(sqlserver.int16(40000)).contains("too large"))
+  assert(own(sqlserver.int32(-3_000_000_000)).contains("too large"))
+  assert(own(sqlserver.money(922337203685478.0)).contains("too large"))
+  assert(wire(sqlserver.money(300000.0), Kind(kinds.MONEYN, kinds.Small, 4, 4)).contains("too large"))
+  assert(own(sqlserver.guid("not one")).contains("32 hexadecimal"))
+  assert(own(sqlserver.guid("6f9619ff-8b86-d011-b42d-00c04fc964fz")).contains("32 hexadecimal"))
+  assert(own(sqlserver.guid("6f9619ff8b86-d011-b42d-00c04fc964ff-")).contains("32 hexadecimal"))
+  assert(own(sqlserver.varchar("雪")).contains("code page"))
+  assert(own(sqlserver.varchar("🍁")).contains("code page"))
+  assert(own(sqlserver.datetime(time.date_time(1700, 1, 1, 0, 0, 0))).contains("before 1753"))
+  let minute = Kind(kinds.DATETIMEN, kinds.Small, 4, 4)
+  assert(wire(sqlserver.datetime(time.date_time(1899, 1, 1, 0, 0, 0)), minute).contains("before 1900"))
+  let short = Kind(kinds.NVARCHAR, kinds.Medium, 0, 4)
+  assert(wire(sqlserver.text("abc"), short).contains("too long"))
+  assert(wire(sqlserver.blob(octets([1])), short).contains("it's bytes"))
+  assert(wire(sqlserver.text("x"), Kind(kinds.VARBINARY, kinds.Medium, 0, 10)).contains("isn't bytes"))
+  assert(wire(sqlserver.text("x"), Kind(kinds.INTN, kinds.Small, 4, 4)).contains("whole number"))
+  assert(wire(sqlserver.decimal(1.5), Kind(kinds.INTN, kinds.Small, 4, 4)).contains("whole number"))
+  assert(wire(sqlserver.integer(2), Kind(kinds.BITN, kinds.Small, 1, 1)).contains("neither 0 nor 1"))
+  assert(wire(sqlserver.text("x"), Kind(kinds.FLOATN, kinds.Small, 8, 8)).contains("isn't a number"))
+  assert(wire(sqlserver.text("x"), Kind(kinds.DATE, kinds.Small, 3, 3)).contains("isn't a date"))
+  assert(wire(sqlserver.null_value(), Kind(kinds.INTN, kinds.Fixed, 4, 4)).contains("takes no NULL"))
+  assert(wire(sqlserver.text("x"), Kind(kinds.VARIANT, kinds.Large)).contains("can't be sent"))
+}
+
+// A value goes into a column of another type by its text, as in a load.
+fn test_one_type_in_another() {
+  let int4 = Kind(kinds.INTN, kinds.Small, 4, 4)
+  assert_eq(wire(sqlserver.text("7"), int4), "0407000000")
+  assert_eq(wire(sqlserver.decimal(7.00), int4), "0407000000")
+  assert_eq(wire(sqlserver.bit(true), int4), "0401000000")
+  assert_eq(wire(sqlserver.text("true"), Kind(kinds.BITN, kinds.Small, 1, 1)), "0101")
+  assert_eq(wire(sqlserver.text("false"), Kind(kinds.BITN, kinds.Small, 1, 1)), "0100")
+  assert_eq(wire(sqlserver.integer(2), Kind(kinds.FLOATN, kinds.Small, 4, 4)), "0400000040")
+  assert_eq(wire(sqlserver.real(1.5), Kind(kinds.FLOATN, kinds.Fixed, 4, 4)), "0000c03f")
+  assert_eq(wire(sqlserver.text("2026-12-31"), Kind(kinds.DATE, kinds.Small, 3, 3)), "038c4a0b")
+  let words = Kind(kinds.NVARCHAR, kinds.Medium, 0, 100, 0, 0, COLLATION(), 1252)
+  let day = time.date_time(2026, 12, 31, 23, 59, 58)
+  for pair in [
+    [wire(sqlserver.date(day), words), wire(sqlserver.text("2026-12-31"), words)],
+    [wire(sqlserver.clock(day), words), wire(sqlserver.text("23:59:58.0000000"), words)],
+    [wire(sqlserver.datetime2(day), words), wire(sqlserver.text("2026-12-31 23:59:58.0000000"), words)],
+    [wire(sqlserver.moment(day), words), wire(sqlserver.text("2026-12-31T23:59:58Z"), words)],
+    [wire(sqlserver.integer(5), words), wire(sqlserver.text("5"), words)],
+    [wire(sqlserver.real(2.5), words), wire(sqlserver.text("2.5"), words)],
+    [wire(sqlserver.varchar("a"), words), wire(sqlserver.xml("a"), words)],
+    [wire(sqlserver.guid("a"), words), wire(sqlserver.text("a"), words)],
+  ] {
+    assert_eq(pair[0], pair[1])
+  }
+}
+
+fn test_declarations() {
+  let c = COLLATION()
+  assert_eq(declared(kind_of(sqlserver.text("x"), c)), "nvarchar(4000)")
+  assert_eq(declared(kind_of(sqlserver.text("x".repeat(4001)), c)), "nvarchar(max)")
+  assert_eq(declared(kind_of(sqlserver.varchar("x".repeat(8001)), c)), "varchar(max)")
+  assert_eq(declared(kind_of(sqlserver.blob(octets([1])), c)), "varbinary(8000)")
+  assert_eq(declared(kind_of(sqlserver.decimal(12.345), c)), "decimal(9,3)")
+  assert_eq(declared(kind_of(sqlserver.decimal(12345678901.5), c)), "decimal(19,1)")
+  assert_eq(declared(kind_of(sqlserver.decimal(12345678901234567890.5), c)), "decimal(28,1)")
+  assert_eq(declared(kind_of(sqlserver.moment(time.now()), c)), "datetimeoffset(7)")
+  assert_eq(declared(kind_of(sqlserver.tinyint(1), c)), "tinyint")
+  assert_eq(declared(kind_of(sqlserver.table("dbo.Ids", []), c)), "nothing")
+  let names: List[String] = values.Type.all().map(fn(t) => declared(kind_of(null_of(t), c)).split("(")[0])
+  assert_eq(names, values.Type.all().map(fn(t) => t.text()))
+}
+
+fn test_the_type_of_a_column_of_values() -> ! {
+  let c = COLLATION()
+  assert_eq(declared(column_kind([sqlserver.decimal(1.5), sqlserver.null_value(), sqlserver.decimal(12345678901.25)], c)?), "decimal(19,2)")
+  assert_eq(declared(column_kind([sqlserver.decimal(0.0000000000000000000000000001), sqlserver.decimal(12345678901234567890123.0)], c)?), "decimal(38,28)")
+  assert_eq(declared(column_kind([sqlserver.text("a"), sqlserver.text("x".repeat(5000)), sqlserver.text("b")], c)?), "nvarchar(max)")
+  assert_eq(declared(column_kind([sqlserver.tinyint(1), sqlserver.integer(5)], c)?), "bigint")
+  assert_eq(declared(column_kind([null_of(values.Date)], c)?), "date")
+  assert_eq(declared(column_kind([], c)?), "nvarchar(4000)")
+  match column_kind([sqlserver.text("a"), sqlserver.integer(1)], c) {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("one type"))
+  }
+}
+
+// ================================================================ dates
+
+fn test_dates_of_every_age() {
+  assert_eq(date_text(0), "0001-01-01")
+  assert_eq(date_text(58), "0001-02-28")
+  assert_eq(date_text(59), "0001-03-01")
+  assert_eq(date_text(730_178), "2000-02-29")
+  assert_eq(date_text(739_980), "2026-12-31")
+  assert_eq(date_text(3_652_058), "9999-12-31")
+  assert_eq(date_text(3_652_059), "0000-00-00")
+  assert_eq(date_text(-1), "0000-00-00")
+  assert_eq(clock_text(0, 0), "00:00:00")
+  assert_eq(clock_text(86_399_123_456_789, 3), "23:59:59.123")
+  match moment_of(0, 0) {
+    some(_) -> assert(false)
+    none -> {}
+  }
+}
+
+// ================================================================ code pages
+
+fn test_code_pages() {
+  // By the old number of a sort order, and by language.
+  let by = fn(hex: String) -> Int => page_of(unhex(hex))
+  assert_eq(by("0904d00034"), 1252)
+  assert_eq(by("000000001e"), 437)
+  assert_eq(by("000000002a"), 850)
+  assert_eq(by("0000000037"), 850)
+  assert_eq(by("0000000050"), 1250)
+  assert_eq(by("0000000069"), 1251)
+  assert_eq(by("0000000070"), 1253)
+  assert_eq(by("0000000080"), 1254)
+  assert_eq(by("0000000088"), 1255)
+  assert_eq(by("0000000090"), 1256)
+  assert_eq(by("0000000098"), 1257)
+  assert_eq(by("00000000c0"), 932)
+  assert_eq(by("00000000c2"), 949)
+  assert_eq(by("00000000c4"), 950)
+  assert_eq(by("00000000c6"), 936)
+  assert_eq(by("00000000cc"), 874)
+  assert_eq(by("1104d00000"), 932)
+  assert_eq(by("0408d00000"), 936)
+  assert_eq(by("0404d00000"), 950)
+  assert_eq(by("1a0c000000"), 1251)
+  assert_eq(by("1a04000000"), 1250)
+  assert_eq(by("2c08000000"), 1251)
+  assert_eq(by("2c04000000"), 1254)
+  assert_eq(by("1204000000"), 949)
+  assert_eq(by("1e04000000"), 874)
+  assert_eq(by("1904000000"), 1251)
+  assert_eq(by("0804000000"), 1253)
+  assert_eq(by("1f04000000"), 1254)
+  assert_eq(by("0d04000000"), 1255)
+  assert_eq(by("0104000000"), 1256)
+  assert_eq(by("2504000000"), 1257)
+  assert_eq(by("2a04000000"), 1258)
+  assert_eq(by("3904000000"), 0)
+  assert_eq(by("0904000400"), 65001)
+}
+
+// Written by Python's codecs.
+fn test_text_in_each_page() {
+  for t in [
+    ["1252", "caf\u{e9} \u{20ac}", "636166e92080"],
+    ["1252", "a\u{a0}\u{81}", "61a081"],
+    ["437", "\u{e9}\u{3b1}", "82e0"],
+    ["850", "\u{e9}\u{f8}", "829b"],
+    ["874", "\u{e01}", "a1"],
+    ["1250", "Łódź", "a3f3649f"],
+    ["1251", "Привет", "cff0e8e2e5f2"],
+    ["1253", "αβγ", "e1e2e3"],
+    ["1254", "ğış", "f0fdfe"],
+    ["1255", "שלום", "f9ece5ed"],
+    ["1256", "سلام", "d3e1c7e3"],
+    ["1257", "ąčę", "e0e8e6"],
+    ["1258", "ơư", "f5fd"],
+    ["932", "日本 ｱb", "93fa967b20b162"],
+    ["936", "中文€", "d6d0cec480"],
+    ["949", "한국", "c7d1b1b9"],
+    ["950", "中文", "a4a4a4e5"],
+    ["65001", "雪", "e99baa"],
+  ] {
+    let page = t[0].to_int() ?? 0
+    assert_eq((page_bytes(t[1], page) ?? "".to_bytes()).hex(), t[2])
+    assert_eq(page_text(unhex(t[2]), 0, t[2].len() / 2, page), t[1])
+  }
+  let long = "only plain letters here, and then é"
+  let b = page_bytes(long, 1252) ?? "".to_bytes()
+  assert_eq(page_text(b, 0, b.len(), 1252), long)
+  assert_eq(page_text(b, 0, 20, 932), long.slice(0, 20))
+}
+
+// Bytes that aren't text of their page.
+fn test_broken_text_in_a_page() {
+  assert_eq(page_text(unhex("61ff"), 0, 2, 874), "a\u{fffd}")
+  // Half a character at the end, before a plain letter, and one that doesn't exist.
+  assert_eq(page_text(unhex("6193"), 0, 2, 932), "a\u{fffd}")
+  assert_eq(page_text(unhex("930a"), 0, 2, 932), "\u{fffd}\n")
+  assert_eq(page_text(unhex("93ff61"), 0, 3, 932), "\u{fffd}a")
+  assert_eq(page_text(unhex("ff61"), 0, 2, 950), "\u{fffd}a")
+}
+
+// ================================================================ single values
+
+fn test_numbers_of_any_size() {
+  assert_eq(digits(unhex("0100000000"), 0, 5, 2), "0.00")
+  assert_eq(digits(unhex("00cf070000"), 0, 5, 2), "-19.99")
+  assert_eq(digits(unhex("0000000000"), 0, 5, 0), "0")
+  assert_eq(digits(unhex("01ffffffffffffffff"), 0, 9, 0), "18446744073709551615")
+  assert_eq(digits(unhex("01ffffffffffffffffffffffffffffffff"), 0, 17, 0), "340282366920938463463374607431768211455")
+  assert_eq(digits(unhex("010000000001000000"), 0, 9, 3), "4294967.296")
+  assert_eq(digits(unhex("01"), 0, 1, 0), "0")
+  assert_eq(with_point("-5", 4), "-0.0005")
+}
+
+fn test_variants() {
+  let of = fn(hex: String) -> String {
+    let b = unhex(hex)
+    variant(b, 0, b.len()).text() ?? "bytes"
+  }
+  assert_eq(of("380007000000"), "7")
+  assert_eq(of("300009"), "9")
+  assert_eq(of("34000900"), "9")
+  assert_eq(of("7f000900000000000000"), "9")
+  assert_eq(of("320001"), "1")
+  assert_eq(of("3b000000c03f"), "1.5")
+  assert_eq(of("3e0000000000000002c0"), "-2.25")
+  assert_eq(of("7a0068c5ffff"), "-1.5000")
+  assert_eq(of("3c00000000004e61bc00"), "1234.5678")
+  assert_eq(of("3a0031b53903"), "2026-12-31 13:45:00")
+  assert_eq(of("3d0031b50000ff818b01"), "2026-12-31 23:59:59.997")
+  assert_eq(of("2400ff19966f868b11d0b42d00c04fc964ff"), "6f9619ff-8b86-d011-b42d-00c04fc964ff")
+  assert_eq(of("28008c4a0b"), "2026-12-31")
+  assert_eq(of("29010787694b29c9"), "23:59:58.1234567")
+  assert_eq(of("2a0103ab5426058c4a0b"), "2026-12-31 23:59:58.123")
+  assert_eq(of("2b010740b31062088d4a0bd4fe"), "2026-12-31 20:00:00.5000000 -05:00")
+  assert_eq(of("6c020a02" + "01cf070000"), "19.99")
+  assert_eq(of("e7070904d00034c800" + "6100e900"), "aé")
+  assert_eq(of("a7070904d000340a00" + "61e9"), "aé")
+  assert_eq(of("a50264006162"), "ab")
+  // Sizes that aren't the type's: only bytes.
+  assert_eq(of("38000700"), "\u{7}\0")
+  assert_eq(of("290109" + "8769"), "bytes")
+  assert_eq(of("6c02" + "0a63" + "01cf070000"), "bytes")
+}
+
+fn test_times_with_offsets_go_over_midnight() {
+  // 00:30 UTC on 1 January, seen from +05:30 and from -01:00.
+  let cell = fn(hex: String) -> String {
+    let b = unhex(hex)
+    Cell(0x2B, b, 0, b.len(), 0).text() ?? ""
+  }
+  assert_eq(cell("0807008d4a0b4a01"), "2027-01-01 06:00:00 +05:30")
+  assert_eq(cell("0807008d4a0bc4ff"), "2026-12-31 23:30:00 -01:00")
+  assert_eq(cell("784a018c4a0b3c00"), "2027-01-01 00:30:00 +01:00")
+}
+
+// ================================================================ what the server says
+
+private fn said(number: Int, class: Int) -> Message {
+  Message(number, 1, class, "text", "PRETEND", "", 1)
+}
+
+fn test_each_error_has_its_kind() {
+  let kind = fn(n: Int) -> String => kind_text(server_error([said(n, 16)]).kind)
+  assert_eq(kind(2627), "Conflict")
+  assert_eq(kind(1205), "Conflict")
+  assert_eq(kind(18456), "Unauthorized")
+  assert_eq(kind(229), "Forbidden")
+  assert_eq(kind(208), "NotFound")
+  assert_eq(kind(515), "Invalid")
+  assert_eq(kind(40613), "Unavailable")
+  assert_eq(kind(102), "Failed")
+  let bad = server_error([said(823, 24), said(3621, 10)])
+  assert_eq(kind_text(bad.kind), "Unavailable")
+  assert_eq(bad.fields["broken"] ?? "", "yes")
+  assert_eq(bad.fields["others"] ?? "", "text [3621]")
+}
+
+fn test_messages_are_cleaned() {
+  assert_eq(clean("a\nb\u{1b}[31m\u{7f}c\u{85}d\u{2028}e\u{202e}f\u{2067}g é €", []), "a b [31m c d e f g é €")
+  let long = clean("x".repeat(5000), [])
+  assert_eq(long.len(), 4003)
+}
+
+fn test_secrets_are_hidden_in_every_form() {
+  let secret = "Pâss/wörd+1"
+  for said in [
+    secret, "PâSS/wöRD+1", "P%C3%A2ss%2Fw%C3%B6rd%2B1", secret.to_bytes().hex(), secret.to_bytes().hex().upper(),
+    utf16(secret).hex(), "UMOiL3PDtnJkKzE=",
+  ] {
+    let out = hide("before {said} and {said} after", [secret, ""])
+    if said != "UMOiL3PDtnJkKzE=" {
+      assert_eq(out, "before [hidden] and [hidden] after")
+    }
+  }
+  assert_eq(hide("nothing here", [secret]), "nothing here")
+  let b = secret.to_bytes()
+  assert_eq(hide(base64.encode(b) + " " + base64.encode(utf16(secret)), [secret]), "[hidden] [hidden]")
+}
+
+fn test_the_words_of_a_secret() {
+  assert_eq(sqlserver.text("hunter2").secret().words(), "hunter2")
+  assert_eq(sqlserver.integer(5).words(), "5")
+  assert_eq(sqlserver.decimal(5.5).words(), "5.5")
+  assert_eq(sqlserver.varchar("a").words(), "a")
+  assert_eq(sqlserver.xml("a").words(), "a")
+  assert_eq(sqlserver.guid("a").words(), "a")
+  assert_eq(sqlserver.blob("ab".to_bytes()).words(), "ab")
+  assert_eq(sqlserver.blob(octets([255])).words(), "ff")
+  assert_eq(sqlserver.bit(true).words(), "")
+}

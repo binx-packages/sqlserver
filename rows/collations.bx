@@ -1,0 +1,244 @@
+/*
+  Collations: how text of a varchar column was written. The collation says the code
+  page, by its own number (the old SQL_... collations) or by its language.
+*/
+
+import rows.codepages.{cp932, cp936, cp949, cp950, single}
+
+// Pages that aren't Windows code pages.
+let UTF8 = 65001
+let UNKNOWN = 0
+
+/*
+  The code page of a collation's five bytes: the language's number in 20 bits, flags
+  (one of them says UTF-8), and the sort order's number.
+*/
+fn page_of(collation: Bytes) -> Int {
+  let info = collation.uint32_le(0)
+  if info & 0x0400_0000 != 0 {
+    return UTF8
+  }
+  let sort = collation.byte(4)
+  sort == 0 ? by_language(info & 0xF_FFFF) : by_sort(sort)
+}
+
+private fn by_sort(sort: Int) -> Int {
+  if sort >= 30 and sort <= 35 {
+    return 437
+  }
+  if sort >= 40 and sort <= 49 or sort >= 55 and sort <= 61 {
+    return 850
+  }
+  if sort >= 80 and sort <= 98 {
+    return 1250
+  }
+  if sort >= 104 and sort <= 108 {
+    return 1251
+  }
+  if sort >= 112 and sort <= 124 {
+    return 1253
+  }
+  if sort >= 128 and sort <= 130 {
+    return 1254
+  }
+  if sort >= 136 and sort <= 138 {
+    return 1255
+  }
+  if sort >= 144 and sort <= 146 {
+    return 1256
+  }
+  if sort >= 152 and sort <= 160 {
+    return 1257
+  }
+  match sort {
+    192, 193, 200 -> 932
+    194, 195, 201 -> 949
+    196, 197, 202 -> 950
+    198, 199, 203 -> 936
+    204, 205, 206 -> 874
+    _ -> 1252
+  }
+}
+
+// A language's number has its variant in the upper bits: Chinese, Serbian,
+// Azerbaijani and Uzbek are written in two ways.
+private fn by_language(lcid: Int) -> Int {
+  let place = lcid & 0xFFFF
+  match place & 0x3FF {
+    0x04 -> place == 0x0804 or place == 0x1004 ? 936 : 950
+    0x1A -> place == 0x0C1A or place == 0x1C1A or place == 0x201A ? 1251 : 1250
+    0x2C, 0x43 -> place >= 0x0800 ? 1251 : 1254
+    0x11 -> 932
+    0x12 -> 949
+    0x1E -> 874
+    0x05, 0x0E, 0x15, 0x18, 0x1B, 0x1C, 0x24, 0x42 -> 1250
+    0x02, 0x19, 0x22, 0x23, 0x2F, 0x3F, 0x44, 0x6D, 0x85 -> 1251
+    0x08 -> 1253
+    0x1F -> 1254
+    0x0D -> 1255
+    0x01, 0x20, 0x29, 0x80, 0x8C -> 1256
+    0x25, 0x26, 0x27 -> 1257
+    0x2A -> 1258
+    // Languages without a code page: their columns are nvarchar.
+    0x39, 0x5A, 0x65, 0x3A, 0x45, 0x4D, 0x51, 0x53, 0x54, 0x61, 0x63, 0x81 -> UNKNOWN
+    _ -> 1252
+  }
+}
+
+// ================================================================ reading
+
+/*
+  The bytes from `from` to `to` as text. What isn't a character of the page becomes
+  the replacement character.
+*/
+fn page_text(b: Bytes, from: Int, to: Int, page: Int) -> String {
+  // Plain letters are the same in every page.
+  var at = from
+  while to - at >= 8 and b.int64_le(at) & HIGH == 0 {
+    at += 8
+  }
+  while at < to and b.byte(at) < 128 {
+    at += 1
+  }
+  if at == to or page == UTF8 or page == UNKNOWN {
+    return b.slice(from, to).to_string_lossy()
+  }
+
+  var out = b.slice(from, at).to_list()
+  let alone = alone_of(page)
+  let double = rows_of(page)
+
+  while at < to {
+    let c = b.byte(at)
+    at += 1
+    if c < 128 {
+      out.push(c)
+      continue
+    }
+
+    var cell = cell_at(alone, c - 128)
+    if double.len() > 0 and cell == "" and at < to {
+      let second = b.byte(at)
+      cell = second >= 64 and c >= 129 and c <= 254 ? cell_at(double[c - 129], second - 64) : ""
+      // Half a character before a plain letter: the letter stays.
+      if cell != "" or second >= 128 {
+        at += 1
+      }
+    }
+    out.append((cell == "" ? "\u{fffd}" : cell).to_bytes())
+  }
+
+  out.to_bytes().to_string_lossy()
+}
+
+// The highest bit of eight bytes.
+let HIGH = -0x7F7F_7F7F_7F7F_7F80
+
+private fn cell_at(row: String, n: Int) -> String {
+  3 * n + 3 > row.len() ? "" : row.slice(3 * n, 3 * n + 3).trim()
+}
+
+private fn alone_of(page: Int) -> String {
+  match page {
+    437 -> single.PAGE_437
+    850 -> single.PAGE_850
+    874 -> single.PAGE_874
+    932 -> cp932.ALONE
+    936 -> cp936.ALONE
+    949 -> cp949.ALONE
+    950 -> cp950.ALONE
+    1250 -> single.PAGE_1250
+    1251 -> single.PAGE_1251
+    1253 -> single.PAGE_1253
+    1254 -> single.PAGE_1254
+    1255 -> single.PAGE_1255
+    1256 -> single.PAGE_1256
+    1257 -> single.PAGE_1257
+    1258 -> single.PAGE_1258
+    _ -> single.PAGE_1252
+  }
+}
+
+private fn rows_of(page: Int) -> List[String] {
+  match page {
+    932 -> cp932.ROWS
+    936 -> cp936.ROWS
+    949 -> cp949.ROWS
+    950 -> cp950.ROWS
+    _ -> []
+  }
+}
+
+// ================================================================ writing
+
+/*
+  Text as the bytes of a page; none when a character isn't in it. (Windows would write
+  a question mark there, and the text would have changed without a word.)
+*/
+fn page_bytes(text: String, page: Int) -> Bytes? {
+  let b = text.to_bytes()
+  if page == UTF8 {
+    return b
+  }
+
+  let alone = alone_of(page)
+  let double = rows_of(page)
+  var out: List[Byte] = []
+  var at = 0
+
+  while at < b.len() {
+    let c = b.byte(at)
+    if c < 128 {
+      out.push(c)
+      at += 1
+      continue
+    }
+
+    let size = c < 224 ? 2 : (c < 240 ? 3 : 4)
+    let one = (b.slice(at, at + size).to_string() ?? "").pad_left(size == 2 ? 2 : 1, " ")
+    at += size
+
+    let n = size == 4 ? none : place_of(alone, one)
+    match n {
+      some(k) -> {
+        out.push(128 + k)
+        continue
+      }
+      none -> {}
+    }
+
+    var found = false
+    for i, row in double {
+      match size == 4 ? none : place_of(row, one) {
+        some(k) -> {
+          out.push(129 + i)
+          out.push(64 + k)
+          found = true
+          break
+        }
+        none -> {}
+      }
+    }
+    if not found {
+      return none
+    }
+  }
+
+  out.to_bytes()
+}
+
+// Which cell of a row is `one`, three bytes long.
+private fn place_of(row: String, one: String) -> Int? {
+  var from = 0
+  while true {
+    match row.find(one, from) {
+      some(at) -> {
+        if at % 3 == 0 {
+          return at / 3
+        }
+        from = at + 1
+      }
+      none -> return none
+    }
+  }
+}

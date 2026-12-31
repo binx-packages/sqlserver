@@ -1,0 +1,260 @@
+/*
+  One value as it came, read as text, a number, a date or bytes.
+*/
+
+import json
+import math
+import time
+import connection.reading.{text16}
+import rows.clocks.{DAY, TO_1900, clock_text, date_text, moment_of, pad}
+import rows.collations.{page_of, page_text}
+import rows.kinds.{clock_size}
+
+type Cell {
+  code: Int
+  data: Bytes
+  at: Int
+  size: Int
+  scale: Int = 0
+  page: Int = 0
+
+  fn bytes(self) -> Bytes {
+    self.data.slice(self.at, self.at + self.size)
+  }
+
+  // As SQL Server writes it; none when it's nothing a text can be.
+  fn text(self) -> String? {
+    let end = self.at + self.size
+    match self.code {
+      0xE7, 0xEF, 0x63, 0xF1 -> text16(self.data, self.at, end)
+      0xA7, 0xAF, 0x23 -> page_text(self.data, self.at, end, self.page)
+      0x26 -> "{self.int()}"
+      0x68 -> self.data.byte(self.at) == 0 ? "0" : "1"
+      0x6A -> digits(self.data, self.at, self.size, self.scale)
+      0x6D -> "{self.float()}"
+      0x6E -> with_point("{self.int()}", 4)
+      0x24 -> guid_text(self.data, self.at)
+      0x28 -> date_text(self.days(0))
+      0x29 -> clock_text(self.clock(), self.scale)
+      0x2A -> "{date_text(self.days(self.size - 3))} {clock_text(self.clock(), self.scale)}"
+      0x2B -> self.with_offset()
+      0x6F -> {
+        let day = date_text(self.old_day())
+        "{day} {clock_text(self.old_clock(), self.size == 4 ? 0 : 3)}"
+      }
+      // Bytes: text when they are.
+      _ -> self.bytes().to_string()
+    }
+  }
+
+  // The whole numbers: tinyint has no sign. Money is in ten thousandths, its
+  // upper half first.
+  fn int(self) -> Int {
+    if self.code == 0x6E and self.size == 8 {
+      return (self.data.int32_le(self.at) << 32) | self.data.uint32_le(self.at + 4)
+    }
+    match self.size {
+      1 -> self.data.byte(self.at)
+      2 -> self.data.int16_le(self.at)
+      4 -> self.data.int32_le(self.at)
+      _ -> self.data.int64_le(self.at)
+    }
+  }
+
+  fn float(self) -> Float {
+    self.size == 4 ? math.float32_from_bits(self.data.uint32_le(self.at)) : math.float_from_bits(self.data.int64_le(self.at))
+  }
+
+  // Bytes for a column of bytes; anything else as its text.
+  fn raw(self) -> Bytes {
+    match self.code {
+      0xA5, 0xAD, 0x22, 0xF0 -> self.bytes()
+      _ -> (self.text() ?? "").to_bytes()
+    }
+  }
+
+  // ---------------------------------------------------------------- dates
+
+  // Three bytes of days from the year 1, `skip` bytes after the start.
+  private fn days(self, skip: Int) -> Int {
+    let at = self.at + skip
+    self.data.byte(at) | (self.data.byte(at + 1) << 8) | (self.data.byte(at + 2) << 16)
+  }
+
+  // The time of day, in nanoseconds: a count of the smallest part that the
+  // column keeps.
+  private fn clock(self) -> Int {
+    var n = 0
+    for i in 0..clock_size(self.scale) {
+      n = n | (self.data.byte(self.at + i) << (8 * i))
+    }
+    for _ in self.scale..9 {
+      n *= 10
+    }
+    n % DAY
+  }
+
+  // datetime and smalldatetime: from 1900, with 300 parts in a second, or minutes.
+  private fn old_day(self) -> Int {
+    TO_1900 + (self.size == 4 ? self.data.uint16_le(self.at) : self.data.int32_le(self.at))
+  }
+
+  private fn old_clock(self) -> Int {
+    if self.size == 4 {
+      return self.data.uint16_le(self.at + 2) * 60_000_000_000 % DAY
+    }
+    // To the millisecond, as SQL Server shows it: .000, .003, .007.
+    (self.data.uint32_le(self.at + 4) * 10 + 1) / 3 * 1_000_000 % DAY
+  }
+
+  // datetimeoffset travels in UTC, and is shown as the clocks of its place read.
+  private fn with_offset(self) -> String {
+    let minutes = self.data.int16_le(self.at + self.size - 2)
+    var days = self.days(self.size - 5)
+    var ns = self.clock() + minutes * 60_000_000_000
+    while ns < 0 {
+      ns += DAY
+      days -= 1
+    }
+    while ns >= DAY {
+      ns -= DAY
+      days += 1
+    }
+    let away = minutes < 0 ? -minutes : minutes
+    "{date_text(days)} {clock_text(ns, self.scale)} {minutes < 0 ? "-" : "+"}{pad(away / 60, 2)}:{pad(away % 60, 2)}"
+  }
+
+  // As a moment: a date is its first instant, and what says no offset is UTC.
+  fn moment(self) -> time.Time? {
+    match self.code {
+      0x28 -> moment_of(self.days(0), 0)
+      0x2A -> moment_of(self.days(self.size - 3), self.clock())
+      0x2B -> {
+        let minutes = self.data.int16_le(self.at + self.size - 2)
+        let t: time.Time = match moment_of(self.days(self.size - 5), self.clock()) {
+          some(t) -> t
+          none -> return none
+        }
+        minutes == 0 or minutes > 840 or minutes < -840 ? t : t.with_offset(minutes * 60)
+      }
+      0x6F -> moment_of(self.old_day(), self.old_clock())
+      _ -> {
+        match time.parse(self.text() ?? "") {
+          ok(t) -> t
+          err(_) -> none
+        }
+      }
+    }
+  }
+}
+
+// ================================================================ a variant
+
+/*
+  A sql_variant says its type in each value: the type, how many bytes describe it,
+  those, and the value. One that doesn't add up is read as bytes.
+*/
+fn variant(data: Bytes, at: Int, size: Int) -> Cell {
+  let code = data.byte(at)
+  let about = data.byte(at + 1)
+  let from = at + 2 + about
+  let left = size - 2 - about
+  let first = about > 0 ? data.byte(at + 2) : 0
+
+  match code {
+    0x30, 0x34, 0x38, 0x7F -> sized(Cell(0x26, data, from, left), code == 0x30 ? 1 : (code == 0x34 ? 2 : (code == 0x38 ? 4 : 8)))
+    0x32 -> sized(Cell(0x68, data, from, left), 1)
+    0x3B, 0x3E -> sized(Cell(0x6D, data, from, left), code == 0x3B ? 4 : 8)
+    0x7A, 0x3C -> sized(Cell(0x6E, data, from, left), code == 0x7A ? 4 : 8)
+    0x3A, 0x3D -> sized(Cell(0x6F, data, from, left), code == 0x3A ? 4 : 8)
+    0x24 -> sized(Cell(0x24, data, from, left), 16)
+    0x28 -> sized(Cell(0x28, data, from, left), 3)
+    0x29, 0x2A, 0x2B -> {
+      let scale = first > 7 ? 7 : first
+      sized(Cell(code, data, from, left, scale), clock_size(scale) + (code == 0x29 ? 0 : (code == 0x2A ? 3 : 5)))
+    }
+    0x6A, 0x6C -> {
+      let scale = about == 2 ? data.byte(at + 3) : 0
+      left > 17 or scale > 38 ? Cell(0xA5, data, from, left) : Cell(0x6A, data, from, left, scale)
+    }
+    0xE7, 0xEF -> Cell(0xE7, data, from, left)
+    0xA7, 0xAF -> Cell(0xA7, data, from, left, 0, about >= 5 ? page_of(data.slice(at + 2, at + 7)) : 0)
+    _ -> Cell(0xA5, data, from, left)
+  }
+}
+
+private fn sized(c: Cell, size: Int) -> Cell {
+  c.size == size ? c : Cell(0xA5, c.data, c.at, c.size)
+}
+
+// ================================================================ numbers
+
+/*
+  A decimal: 1 for a number that isn't below 0, then the digits as one whole number
+  of up to 16 bytes, the lowest first.
+*/
+fn digits(data: Bytes, at: Int, size: Int, scale: Int) -> String {
+  var parts: List[Int] = []
+  for i in 0..(size + 2) / 4 {
+    var n = 0
+    for k in 0..4 {
+      let p = 1 + 4 * i + k
+      n = n | ((p < size ? data.byte(at + p) : 0) << (8 * k))
+    }
+    parts.push(n)
+  }
+  while parts.len() > 0 and parts[parts.len() - 1] == 0 {
+    parts.truncate(parts.len() - 1)
+  }
+
+  var text = ""
+  if parts.len() <= 1 or parts.len() == 2 and parts[1] < 0x8000_0000 {
+    text = "{(parts.len() > 1 ? parts[1] << 32 : 0) | (parts.len() > 0 ? parts[0] : 0)}"
+  } else {
+    // Nine digits at a time, from the end.
+    while parts.len() > 0 {
+      var rest = 0
+      var i = parts.len() - 1
+      while i >= 0 {
+        let n = (rest << 32) | parts[i]
+        parts[i] = n / 1_000_000_000
+        rest = n % 1_000_000_000
+        i -= 1
+      }
+      while parts.len() > 0 and parts[parts.len() - 1] == 0 {
+        parts.truncate(parts.len() - 1)
+      }
+      text = (parts.len() > 0 ? pad(rest, 9) : "{rest}") + text
+    }
+  }
+
+  let below = data.byte(at) == 0 and text != "0"
+  (below ? "-" : "") + with_point(text, scale)
+}
+
+// A whole number with a point before its last `scale` digits.
+fn with_point(number: String, scale: Int) -> String {
+  if scale == 0 {
+    return number
+  }
+  let below = number.starts_with("-")
+  let digits = (below ? number.slice(1, number.len()) : number).pad_left(scale + 1, "0")
+  let at = digits.len() - scale
+  "{below ? "-" : ""}{digits.slice(0, at)}.{digits.slice(at, digits.len())}"
+}
+
+// A uniqueidentifier: its first three groups travel with the lowest byte first.
+fn guid_text(data: Bytes, at: Int) -> String {
+  let order = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+  var out: List[Byte] = []
+  for i in order {
+    out.push(data.byte(at + i))
+  }
+  let h = out.to_bytes().hex()
+  "{h.slice(0, 8)}-{h.slice(8, 12)}-{h.slice(12, 16)}-{h.slice(16, 20)}-{h.slice(20, 32)}"
+}
+
+// A name for a message: quoted, with what isn't a letter written out.
+fn shown(name: String) -> String {
+  json.encode(name)
+}

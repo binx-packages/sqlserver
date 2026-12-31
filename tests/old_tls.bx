@@ -1,0 +1,266 @@
+/*
+  The server's side of TLS 1.2, enough for one client: what SQL Server speaks inside its
+  own packets. BinX's own TLS always takes 1.3 when both sides can, and login-only
+  encryption needs the older one. Written from RFC 5246, RFC 5288 and RFC 8422:
+  ECDHE over X25519, a P-256 certificate, AES-128 in GCM.
+
+  For tests only: it checks nothing of the client but its Finished.
+*/
+
+import base64
+import crypto
+import fs
+import net
+import connection.packets.{PRELOGIN, packet}
+import connection.writing.{Writer}
+
+let SUITE = 0xC02B
+
+type OldTls {
+  c: net.Conn
+
+  // The handshake's messages travel in packets of SQL Server's.
+  inside: Bool
+  raw: Bytes = "".to_bytes()
+  records: Bytes = "".to_bytes()
+  said: List[Byte] = []
+
+  read_key: Bytes = "".to_bytes()
+  read_iv: Bytes = "".to_bytes()
+  read_number: Int = 0
+  write_key: Bytes = "".to_bytes()
+  write_iv: Bytes = "".to_bytes()
+  write_number: Int = 0
+
+  // Whether something came from the client. Doesn't wait.
+  var fn waiting(self) -> Bool {
+    let got = self.c.read_bytes_within(0) catch _ { return self.records.len() > 0 }
+    match got {
+      some(b) -> self.raw = self.raw + b
+      none -> self.c.close()
+    }
+    true
+  }
+
+  // Bytes from the client; none when it's gone.
+  private var fn more(self) -> Bool {
+    match self.c.read_bytes() {
+      none -> return false
+      some(b) -> self.raw = self.raw + b
+    }
+    true
+  }
+
+  // The next record whole: its type first, then what it holds.
+  private var fn record(self) -> Bytes? {
+    while true {
+      if self.records.len() >= 5 and self.records.len() >= 5 + self.records.uint16_be(3) {
+        let end = 5 + self.records.uint16_be(3)
+        let one = self.records.slice(0, 1) + self.records.slice(5, end)
+        self.records = self.records.slice(end, self.records.len())
+        return one
+      }
+      if not self.inside {
+        self.records = self.records + self.raw
+        self.raw = "".to_bytes()
+      } else if self.raw.len() >= 8 and self.raw.byte(0) == PRELOGIN and self.raw.len() >= self.raw.uint16_be(2) {
+        let end = self.raw.uint16_be(2)
+        self.records = self.records + self.raw.slice(8, end)
+        self.raw = self.raw.slice(end, self.raw.len())
+        continue
+      }
+      if self.records.len() < 5 or self.records.len() < 5 + self.records.uint16_be(3) {
+        let there = self.more()
+        if not there {
+          return none
+        }
+      }
+    }
+  }
+
+  private var fn send(self, list: List[Bytes]) {
+    var out: List[Byte] = []
+    for b in list {
+      out.append(b)
+    }
+    if self.inside {
+      self.c.write_bytes(packet(PRELOGIN, 1, 1, out.to_bytes()))
+    } else {
+      self.c.write_bytes(out.to_bytes())
+    }
+  }
+
+  // The handshake. false when it goes wrong.
+  var fn agree(self, cert: String, key: String) -> Bool! {
+    let hello = self.record() 
+    let first = hello ?? "".to_bytes()
+    if first.len() < 40 or first.byte(0) != 0x16 {
+      return false
+    }
+    let mine = first.slice(1, first.len())
+    self.said.append(mine)
+    let client_random = mine.slice(6, 38)
+    let server_random = crypto.random_bytes(32)
+
+    var w = Writer()
+    w.int16_be(0x0303)
+    w.bytes(server_random)
+    w.byte(0)
+    w.int16_be(SUITE)
+    w.byte(0)
+    let server_hello = message(2, w.done())
+
+    let der = pem_body(fs.read(cert)?)
+    var c = Writer()
+    c.byte((der.len() + 3) >> 16)
+    c.int16_be(der.len() + 3)
+    c.byte(der.len() >> 16)
+    c.int16_be(der.len())
+    c.bytes(der)
+    let certificate = message(11, c.done())
+
+    let secret = crypto.random_bytes(32)
+    var x = Writer()
+    x.byte(3)
+    x.int16_be(0x001D)
+    x.byte(32)
+    x.bytes(crypto.x25519_public_key(secret))
+    let params = x.done()
+    let signature = crypto.p256_sign_der(fs.read(key)?, client_random + server_random + params)?
+    var k = Writer()
+    k.bytes(params)
+    k.int16_be(0x0403)
+    k.int16_be(signature.len())
+    k.bytes(signature)
+    let exchange = message(12, k.done())
+    let done = message(14, "".to_bytes())
+
+    var flight: List[Byte] = []
+    for m in [server_hello, certificate, exchange, done] {
+      flight.append(m)
+    }
+    self.said.append(flight.to_bytes())
+    self.send([plain_record(0x16, flight.to_bytes())])
+
+    // The client's half of the key, and its first closed message.
+    let answer = self.record() 
+    let half = answer ?? "".to_bytes()
+    if half.len() < 38 or half.byte(0) != 0x16 or half.byte(1) != 16 {
+      return false
+    }
+    self.said.append(half.slice(1, half.len()))
+    let shared = crypto.x25519_shared(secret, half.slice(6, 38))?
+    let master = prf(shared, "master secret", client_random + server_random, 48)
+    let keys = prf(master, "key expansion", server_random + client_random, 40)
+    self.read_key = keys.slice(0, 16)
+    self.write_key = keys.slice(16, 32)
+    self.read_iv = keys.slice(32, 36)
+    self.write_iv = keys.slice(36, 40)
+
+    let change = self.record() 
+    if (change ?? "".to_bytes()).len() != 2 {
+      return false
+    }
+    let closed = self.record() 
+    let finished = self.open(closed ?? "".to_bytes())
+    let before = crypto.sha256(self.said.to_bytes())
+    let wanted = message(20, prf(master, "client finished", before, 12))
+    if (finished ?? "".to_bytes()) != wanted {
+      return false
+    }
+    self.said.append(wanted)
+    let last = message(20, prf(master, "server finished", crypto.sha256(self.said.to_bytes()), 12))
+    let sealed = self.seal(0x16, last)
+    self.send([plain_record(0x14, "\u{1}".to_bytes()), sealed])
+    self.inside = false
+    true
+  }
+
+  private var fn open(self, record: Bytes) -> Bytes? {
+    if record.len() < 25 {
+      return none
+    }
+    let number = self.read_number
+    self.read_number += 1
+    let nonce = self.read_iv + record.slice(1, 9)
+    crypto.aes128_gcm_open(self.read_key, nonce, record.slice(9, record.len()), about(number, record.byte(0), record.len() - 25))
+  }
+
+  private var fn seal(self, kind: Int, data: Bytes) -> Bytes {
+    let number = self.write_number
+    self.write_number += 1
+    var n = Writer()
+    n.int32(0)
+    n.int32(number)
+    let sealed = crypto.aes128_gcm_seal(self.write_key, self.write_iv + n.done(), data, about(number, kind, data.len()))
+    plain_record(kind, n.done() + sealed)
+  }
+
+  // What the client sends after the handshake; none when it's gone.
+  var fn read(self) -> Bytes? {
+    let record = self.record() 
+    let one = record ?? "".to_bytes()
+    if one.len() == 0 or one.byte(0) != 0x17 {
+      return none
+    }
+    let data = self.open(one)
+    data
+  }
+
+  var fn write(self, data: Bytes) {
+    var at = 0
+    while at < data.len() {
+      let end = data.len() - at > 16_000 ? at + 16_000 : data.len()
+      let sealed = self.seal(0x17, data.slice(at, end))
+      self.c.write_bytes(sealed)
+      at = end
+    }
+  }
+}
+
+private fn message(kind: Int, body: Bytes) -> Bytes {
+  var w = Writer()
+  w.byte(kind)
+  w.byte(body.len() >> 16)
+  w.int16_be(body.len() & 0xFFFF)
+  w.bytes(body)
+  w.done()
+}
+
+private fn plain_record(kind: Int, data: Bytes) -> Bytes {
+  var w = Writer()
+  w.byte(kind)
+  w.int16_be(0x0303)
+  w.int16_be(data.len())
+  w.bytes(data)
+  w.done()
+}
+
+private fn about(number: Int, kind: Int, size: Int) -> Bytes {
+  var w = Writer()
+  w.int32(0)
+  w.int16_be(number >> 16)
+  w.int16_be(number & 0xFFFF)
+  w.byte(kind)
+  w.int16_be(0x0303)
+  w.int16_be(size)
+  w.done()
+}
+
+// RFC 5246's own way to make keys.
+private fn prf(secret: Bytes, label: String, seed: Bytes, size: Int) -> Bytes {
+  let all = label.to_bytes() + seed
+  var a = crypto.hmac_sha256(secret, all)
+  var out: List[Byte] = []
+  while out.len() < size {
+    out.append(crypto.hmac_sha256(secret, a + all))
+    a = crypto.hmac_sha256(secret, a)
+  }
+  out.to_bytes().slice(0, size)
+}
+
+fn pem_body(pem: String) -> Bytes {
+  let from = (pem.find("-----BEGIN CERTIFICATE-----") ?? 0) + 27
+  let to = pem.find("-----END CERTIFICATE-----") ?? pem.len()
+  base64.decode(pem.slice(from, to).replace("\n", "")) ?? "".to_bytes()
+}

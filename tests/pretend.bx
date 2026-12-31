@@ -1,0 +1,1585 @@
+/*
+  A pretend SQL Server, written from MS-TDS: enough of one to log in to, ask, load rows
+  into, and stop; and one that lies, for the tests that attack. It knows no SQL: only the
+  statements in `answer` below, by their first word.
+*/
+
+import crypto
+import net
+import shared
+import sqlserver
+import time
+import tls
+import connection.packets.{ANSWER, BATCH, LOGIN, PRELOGIN, PROOF, TOKEN, packet}
+import connection.prelogin.{Option, options_message, read_options}
+import connection.reading.{Look, text16}
+import connection.tunnel.{in_packets}
+import connection.writing.{Writer, octets, units, utf16}
+import connection.{ntlm}
+import rows.cells.{Cell}
+import rows.columns.{Column, columns_of}
+import rows.spots.{Rows, joined}
+import rows.{kinds}
+import tests.old_tls.{OldTls}
+
+// What a server is like.
+type Rules {
+  // 0: a free one, as many tests run at once.
+  port: Int = 0
+
+  // What it answers to "shall we encrypt?" (0 only the login, 1 yes, 2 it can't, 3 it
+  // must), and its certificate, in tests/data.
+  encryption: Int = 1
+  certificate: String = "server"
+
+  // TLS from the first byte; or BinX's own TLS inside packets (1.3), in place of 1.2.
+  strict: Bool = false
+  newer: Bool = false
+
+  user: String = "app"
+  password: String = "p@ss;w0rd é"
+
+  // Sends every login on to there: "host:port".
+  route: String = ""
+
+  // Takes tokens: "" doesn't, "given" in the login, "asked" after saying who gives them.
+  token: String = ""
+  giver: String = "https://login.example.com/montreal"
+  windows: Bool = false
+
+  // Something wrong on purpose, in the first messages.
+  trick: String = ""
+  packet_size: String = ""
+  partner: String = ""
+}
+
+// What the server heard, in order: for the tests to look at.
+type Ear {
+  count: shared.Number
+  lines: shared.Table[Int, String]
+
+  fn hear(self, line: String) {
+    self.lines.put(self.count.add(1), line)
+  }
+
+  // Everything after a start, in order.
+  fn each(self, start: String) -> List[String] {
+    self.all().filter(fn(l) => l.starts_with(start)).map(fn(l) => l.slice(start.len(), l.len()))
+  }
+
+  fn all(self) -> List[String] {
+    var out: List[String] = []
+    for i in 1..self.count.get() + 1 {
+      out.push(self.lines.get(i) ?? "")
+    }
+    out
+  }
+
+  // How many of them begin so.
+  fn times(self, start: String) -> Int {
+    self.all().filter(fn(l) => l.starts_with(start)).len()
+  }
+
+  // What followed `start` the last time.
+  fn last(self, start: String) -> String {
+    let found = self.all().filter(fn(l) => l.starts_with(start))
+    found.len() == 0 ? "" : found[found.len() - 1].slice(start.len(), found[found.len() - 1].len())
+  }
+}
+
+type Pretend {
+  door: net.Listener
+  ear: Ear
+  rules: Rules
+  port: Int
+
+  // How to reach it, with what every test needs.
+  fn address(self) -> String {
+    "Server=localhost,{self.port};{ACCOUNT}"
+  }
+
+  fn connect(self) -> sqlserver.Conn! {
+    sqlserver.connect(self.address())
+  }
+
+  fn stop(self) {
+    self.door.close_listener()
+  }
+}
+
+fn start(rules: Rules) -> Pretend! {
+  let door = rules.port == 0 ? free_door()? : net.listen_on("127.0.0.1", rules.port)?
+  let p = Pretend(door, Ear(shared.number(0), shared.table()), rules, door.port)
+  spawn take(p)
+  p
+}
+
+let ACCOUNT = "User ID=app;Password='p@ss;w0rd é';Database=shop;Certificate=tests/data/ca.pem"
+
+// A port that nobody uses, of those from 27050 on.
+fn free_door() -> net.Listener! {
+  let first = crypto.random_bytes(1).byte(0) % 48
+  for i in 0..48 {
+    let door: net.Listener! = net.listen_on("127.0.0.1", 27050 + (first + i) % 48)
+    match door {
+      ok(d) -> return d
+      err(_) -> {}
+    }
+  }
+  Unavailable("no port is free")
+}
+
+private fn take(p: Pretend) {
+  let loaded: shared.Table[String, Bytes] = shared.table()
+  while true {
+    match p.door.accept() {
+      some(c) -> spawn serve(c, p.rules, p.ear, loaded)
+      none -> return
+    }
+  }
+}
+
+private fn serve(c: net.Conn, rules: Rules, ear: Ear, loaded: shared.Table[String, Bytes]) {
+  ear.hear("connected")
+  var s = Session(c, rules, ear, loaded)
+  s.whole() catch e { ear.hear("ended: {e.message}") }
+  c.close()
+}
+
+// ================================================================ a session
+
+type Session {
+  tcp: net.Conn
+  rules: Rules
+  ear: Ear
+  loaded: shared.Table[String, Bytes]
+  secure: tls.Conn? = none
+  old: OldTls? = none
+  raw: Bytes = "".to_bytes()
+  size: Int = 4096
+  password: String = ""
+  transaction: Int = 0
+  begun: Int = 0
+  statements: List[String] = []
+
+  // The table's columns, between "insert bulk" and the rows.
+  target: String = ""
+
+  private var fn read(self) -> Bytes? {
+    match self.old {
+      some(o) -> {
+        var tls = o
+        let data = tls.read()
+        self.old = tls
+        return data
+      }
+      none -> {}
+    }
+    match self.secure {
+      some(c) -> c.read_bytes()
+      none -> self.tcp.read_bytes()
+    }
+  }
+
+  var fn write(self, data: Bytes) {
+    match self.old {
+      some(o) -> {
+        var tls = o
+        tls.write(data)
+        self.old = tls
+        return
+      }
+      none -> {}
+    }
+    match self.secure {
+      some(c) -> c.write_bytes(data)
+      none -> self.tcp.write_bytes(data)
+    }
+  }
+
+  // One whole message; none when the client left.
+  private var fn message(self) -> Said? {
+    var body: List[Byte] = []
+    while true {
+      while self.raw.len() < 8 or self.raw.len() < self.raw.uint16_be(2) {
+        let more = self.read()
+        match more {
+          some(b) -> self.raw = self.raw + b
+          none -> return none
+        }
+      }
+      let end = self.raw.uint16_be(2)
+      let kind = self.raw.byte(0)
+      let state = self.raw.byte(1)
+      body.append(self.raw.slice(8, end))
+      self.raw = self.raw.slice(end, self.raw.len())
+      if state & 8 != 0 {
+        self.ear.hear("reset")
+      }
+      if state & 1 != 0 {
+        return Said(kind, body.to_bytes())
+      }
+    }
+  }
+
+  var fn send(self, body: Bytes) {
+    self.send_as(ANSWER, body, true)
+  }
+
+  // `last`: the message ends here.
+  var fn send_as(self, kind: Int, body: Bytes, last: Bool) {
+    var out: List[Byte] = []
+    var at = 0
+    var number = 1
+    while true {
+      let end = body.len() - at > self.size - 8 ? at + self.size - 8 : body.len()
+      out.append(packet(kind, last and end == body.len() ? 1 : 0, number, body.slice(at, end)))
+      at = end
+      number += 1
+      if at == body.len() {
+        break
+      }
+    }
+    self.write(out.to_bytes())
+  }
+
+  // ================================================================ from the first byte on
+
+  var fn whole(self) -> ! {
+    if self.rules.strict {
+      self.secure = tls_over(self.tcp, self.rules, false)?
+    }
+    self.greet()?
+    let known = self.log_in()?
+    if not known {
+      return
+    }
+    while true {
+      let said = self.message()
+      match said {
+        none -> return
+        some(m) -> {
+          let going = self.hear(m)?
+          if not going {
+            return
+          }
+        }
+      }
+    }
+  }
+
+  private var fn greet(self) -> ! {
+    let first = self.message()
+    let hello = first ?? Said(0, "".to_bytes())
+    if hello.kind != PRELOGIN {
+      return Invalid("no prelogin: {hello.kind}")
+    }
+    for o in read_options(hello.body)? {
+      match o.id {
+        1 -> self.ear.hear("encrypt {o.data.byte(0)}")
+        2 -> self.ear.hear("instance {o.data.slice(0, o.data.len() - 1).to_string_lossy()}")
+        6 -> self.ear.hear("token {o.data.byte(0)}")
+        _ -> {}
+      }
+    }
+
+    var options = [
+      Option(0, octets([16, 0, 16, 39, 0, 0])),
+      Option(1, octets([self.rules.encryption])),
+      Option(2, octets([0])),
+      Option(3, "".to_bytes()),
+      Option(4, octets([0])),
+    ]
+    if self.rules.token != "" {
+      options.push(Option(6, octets([1])))
+    }
+    match self.rules.trick {
+      "prelogin-silence" -> {
+        let _ = self.message()
+        return
+      }
+      "prelogin-junk" -> {
+        self.write("HTTP/1.1 400 Bad Request\r\n\r\n".to_bytes())
+        return
+      }
+      "prelogin-length" -> {
+        self.send(octets([1, 0, 6, 255, 255, 255, 1]))
+        return
+      }
+      "prelogin-no-end" -> {
+        self.send("".to_bytes())
+        return
+      }
+      "prelogin-cut" -> {
+        self.send(octets([1, 0]))
+        return
+      }
+      "prelogin-more" -> {
+        self.write(packet(ANSWER, 1, 1, options_message(options)) + "more".to_bytes())
+        return
+      }
+      _ -> self.send(options_message(options))
+    }
+
+    if self.rules.strict or self.rules.encryption == 2 {
+      return
+    }
+    if self.rules.trick == "tls-junk" {
+      self.write("not TLS at all, nor a packet".to_bytes())
+      let _ = self.message()
+      return
+    }
+    if self.rules.trick == "tls-length" {
+      self.write(octets([0x12, 1, 0, 3, 0, 0, 1, 0]))
+      return
+    }
+    if self.rules.newer {
+      self.secure = tls_over(self.tcp, self.rules, true)?
+      return
+    }
+    var old = OldTls(self.tcp, true)
+    let name = "tests/data/{self.rules.certificate}"
+    let good = old.agree("{name}.pem", "{name}.key")?
+    if not good {
+      return Invalid("no TLS")
+    }
+    self.old = old
+  }
+
+  // ================================================================ the login
+
+  private var fn log_in(self) -> Bool! {
+    let first = self.message()
+    let m = first ?? Said(0, "".to_bytes())
+    if m.kind != LOGIN {
+      return Invalid("no login: {m.kind}")
+    }
+    if self.rules.encryption == 0 and not self.rules.strict {
+      // Only the login was closed: from here on, in the open.
+      self.old = none
+      self.secure = none
+    }
+
+    let l = read_login(m.body)
+    self.password = l.password
+    self.ear.hear("login {l.user}")
+    self.ear.hear("password {l.password}")
+    self.ear.hear("application {l.application}")
+    self.ear.hear("server {l.server}")
+    self.ear.hear("database {l.database}")
+    self.ear.hear("workstation {l.workstation}")
+    self.ear.hear("language {l.language}")
+    self.ear.hear("version {l.version}")
+    self.ear.hear("size {l.size}")
+    self.ear.hear("read-only {l.read_only}")
+    if l.new_password != "" {
+      self.ear.hear("new password {l.new_password}")
+    }
+
+    var w = Writer()
+    match self.rules.trick {
+      "login-silence" -> {
+        let _ = self.message()
+        return false
+      }
+      "login-drop" -> return false
+      "login-nothing" -> {
+        w.bytes(done(0, 0, 0))
+        self.send(w.done())
+        return false
+      }
+      "login-version" -> {
+        w.bytes(welcome(0x7000_0000))
+        w.bytes(done(0, 0, 0))
+        self.send(w.done())
+        return false
+      }
+      "login-rows" -> {
+        w.bytes(octets([0x79, 0, 0, 0, 0, 0x81, 0, 0]))
+        w.bytes(done(0, 0, 0))
+        self.send(w.done())
+        return false
+      }
+      "login-repeats" -> {
+        w.bytes(failure(18456, 14, "Login failed for user '{l.user}' with '{l.password}' ({utf16(l.password).hex()})"))
+        w.bytes(done(2, 0, 0))
+        self.send(w.done())
+        return false
+      }
+      "login-question" -> {
+        w.byte(0xED)
+        w.int16(4)
+        w.int32(1)
+        self.send(w.done())
+        return false
+      }
+      "login-questions" -> {
+        // One question after another, for ever.
+        while true {
+          self.send(octets([0xED, 4, 0, 1, 0, 0, 0]))
+          let answer = self.message()
+          match answer {
+            some(_) -> self.ear.hear("answered")
+            none -> return false
+          }
+        }
+      }
+      _ -> {}
+    }
+
+    var let_in = l.user == self.rules.user and l.password == self.rules.password
+    if self.rules.windows {
+      self.ear.hear("windows {l.proof.len() > 0}")
+      if l.proof.len() == 0 {
+        return false
+      }
+      let challenge = windows_challenge()
+      w.byte(0xED)
+      w.int16(challenge.len())
+      w.bytes(challenge)
+      self.send(w.done())
+      w = Writer()
+      let answer = self.message()
+      match answer {
+        some(a) -> {
+          self.ear.hear("proof {a.kind == PROOF} {windows_user(a.body)}")
+          let_in = windows_right(a.body, self.rules.user, self.rules.password)
+        }
+        none -> return false
+      }
+    }
+
+    if self.rules.token != "" {
+      self.ear.hear("features {l.features.hex()}")
+      var token = l.token
+      if self.rules.token == "asked" {
+        let who = utf16(self.rules.giver)
+        let what = utf16("https://database.windows.net/")
+        w.byte(0xEE)
+        w.int32(22 + who.len() + what.len())
+        w.int32(2)
+        w.byte(1)
+        w.int32(who.len())
+        w.int32(22)
+        w.byte(2)
+        w.int32(what.len())
+        w.int32(22 + who.len())
+        w.bytes(who)
+        w.bytes(what)
+        self.send(w.done())
+        w = Writer()
+        let answer = self.message()
+        match answer {
+          some(a) -> token = a.kind == TOKEN ? text16(a.body, 8, a.body.len()) : ""
+          none -> return false
+        }
+      }
+      self.ear.hear("given {token}")
+      self.password = token
+      let_in = token == self.rules.password
+    }
+
+    if not let_in {
+      w.bytes(failure(18456, 14, self.rules.token == "" ? "Login failed for user '{l.user}'." : "Login failed for the token {self.password}"))
+      w.bytes(done(2, 0, 0))
+      self.send(w.done())
+      return false
+    }
+
+    if l.database == "missing" {
+      w.bytes(failure(4060, 11, "Cannot open database \"missing\" requested by the login."))
+      w.bytes(done(2, 0, 0))
+      self.send(w.done())
+      return false
+    }
+
+    w.bytes(welcome(l.version))
+    w.bytes(change_text(1, l.database == "" ? "master" : l.database, "master"))
+    w.bytes(info(5701, "Changed database context to '{l.database}'."))
+    w.byte(0xE3)
+    w.int16(8)
+    w.byte(7)
+    w.byte(5)
+    w.bytes(COLLATION())
+    w.byte(0)
+    let size = self.rules.packet_size == "" ? "{l.size}" : self.rules.packet_size
+    w.bytes(change_text(4, size, "4096"))
+    if self.rules.partner != "" {
+      w.bytes(change_text(13, self.rules.partner, ""))
+    }
+    if self.rules.token != "" and self.rules.trick != "token-unread" {
+      w.bytes(octets([0xAE, 2, 0, 0, 0, 0, 255]))
+    }
+    if self.rules.route != "" {
+      let at = self.rules.route.find("|") ?? 0
+      let port = self.rules.route.slice(at + 1, self.rules.route.len()).to_int() ?? 0
+      let name = self.rules.route.slice(0, at)
+      w.byte(0xE3)
+      w.int16(1 + 2 + 1 + 2 + 2 + 2 * units(name) + 2)
+      w.byte(20)
+      w.int16(5 + 2 * units(name))
+      w.byte(self.rules.trick == "route-protocol" ? 1 : 0)
+      w.int16(port)
+      w.long_text(name)
+      w.int16(0)
+    }
+    w.bytes(done(0, 0, 0))
+    self.send(w.done())
+    self.size = size.to_int() ?? 4096
+    true
+  }
+
+  // ================================================================ questions
+
+  private var fn hear(self, m: Said) -> Bool! {
+    match m.kind {
+      6 -> {
+        self.ear.hear("stop")
+        self.send(done(0x20, 0, 0))
+        true
+      }
+
+      1 -> {
+        let from = m.body.uint32_le(0)
+        self.headers(m.body.slice(0, from))
+        let going = self.answer(text16(m.body, from, m.body.len()), [])?
+        going
+      }
+
+      3 -> {
+        let going = self.call(m.body)?
+        going
+      }
+
+      14 -> {
+        let from = m.body.uint32_le(0)
+        self.headers(m.body.slice(0, from))
+        let what = m.body.uint16_le(from)
+        self.ear.hear("transaction {what} {what == 5 ? m.body.byte(from + 2) : 0}")
+        var w = Writer()
+        if what == 5 {
+          self.begun += 1
+          self.transaction = 1000 + self.begun
+          w.bytes(change_number(8, self.transaction, 0))
+        } else {
+          w.bytes(change_number(what == 7 ? 9 : 10, 0, self.transaction))
+          self.transaction = 0
+        }
+        w.bytes(done(0, 0, 0))
+        self.send(w.done())
+        true
+      }
+
+      7 -> {
+        self.take_load(m.body)
+        true
+      }
+
+      _ -> return Invalid("a message of kind {m.kind}")
+    }
+  }
+
+  private fn headers(self, b: Bytes) {
+    if b.len() < 22 or b.uint32_le(4) != 18 or b.uint16_le(8) != 2 {
+      self.ear.hear("wrong headers {b.hex()}")
+    } else if b.int64_le(10) != self.transaction {
+      self.ear.hear("wrong transaction {b.int64_le(10)}, not {self.transaction}")
+    }
+    if b.len() > 22 {
+      var look = Look(b, 28)
+      let one = look.int16()
+      let id = look.text(one / 2)
+      let two = look.int16()
+      let options = look.text(two / 2)
+      let ms = look.int32()
+      self.ear.hear("notice {id}|{options}|{ms}")
+    }
+  }
+
+  // A procedure by name, or one of those with numbers.
+  private var fn call(self, b: Bytes) -> Bool! {
+    let from = b.uint32_le(0)
+    self.headers(b.slice(0, from))
+    var look = Look(b, from)
+    let size = look.int16()
+    var name = ""
+    var number = 0
+    if size == 65535 {
+      number = look.int16()
+    } else {
+      name = look.text(size)
+    }
+    let _ = look.int16()
+    var given: List[Param] = []
+    while look.at < b.len() {
+      let p = read_param(look)
+      look = p.look
+      given.push(p.param)
+    }
+
+    match number {
+      10 -> {
+        let types = given.len() > 1 ? given[1].text() : ""
+        self.ear.hear("types {types}")
+        return self.answer(given[0].text(), given.slice(given.len() > 1 ? 2 : 1, given.len()))
+      }
+      13 -> {
+        self.ear.hear("prepare {given[2].text()} | {given[1].text()}")
+        self.statements.push(given[2].text())
+        self.ear.hear("execute {self.statements.len()}")
+        var head = Writer()
+        head.byte(0xAC)
+        head.int16(0)
+        head.byte(0)
+        head.byte(1)
+        head.int32(0)
+        head.int16(0)
+        head.bytes(octets([0x26, 4, 4]))
+        head.int32(self.statements.len())
+        return self.answer_with(given[2].text(), numbered(given.slice(3, given.len())), head.done())
+      }
+      12 -> {
+        let at = given[0].text().to_int() ?? 0
+        self.ear.hear("execute {at}")
+        if at < 1 or at > self.statements.len() or self.statements[at - 1] == "" {
+          self.send(failure(8179, 16, "Could not find prepared statement with handle {at}.") + done(2, 0, 0))
+          return true
+        }
+        return self.answer(self.statements[at - 1], numbered(given.slice(1, given.len())))
+      }
+      15 -> {
+        let at = given[0].text().to_int() ?? 0
+        self.ear.hear("free {at}")
+        self.statements[at - 1] = ""
+        self.send(octets([0x79, 0, 0, 0, 0]) + done_proc(0))
+        return true
+      }
+      _ -> {}
+    }
+
+    self.ear.hear("call {name} {given.map(fn(p) => "{p.name}={p.text()}{p.out ? " out" : ""}").join(",")}")
+    var w = Writer()
+    match name {
+      "[sp_getapplock]" -> {
+        let wanted = given[0].text()
+        w.byte(0x79)
+        w.int32((wanted == "taken" ? -1 : (wanted == "deadlock" ? -3 : (wanted == "wrong" ? -999 : 0))) & 0xFFFF_FFFF)
+      }
+      "[dbo].[close_order]" -> {
+        w.bytes(columns([number_column("id")]))
+        w.bytes(octets([0xD1, 4, 7, 0, 0, 0]))
+        w.bytes(done_in(0x11, 0xC1, 1))
+        // Each output, with the value that came doubled in: what came goes back.
+        for i, p in given {
+          if p.out {
+            w.byte(0xAC)
+            w.int16(i)
+            w.short_text(p.name)
+            w.byte(1)
+            w.int32(0)
+            w.int16(1)
+            w.bytes(p.info)
+            w.bytes(p.value)
+          }
+        }
+        w.byte(0x79)
+        w.int32(5)
+      }
+      _ -> {
+        w.byte(0x79)
+        w.int32(0)
+      }
+    }
+    w.bytes(done_proc(0))
+    self.send(w.done())
+    true
+  }
+
+  private var fn answer(self, sql: String, given: List[Param]) -> Bool! {
+    self.answer_with(sql, given, "".to_bytes())
+  }
+
+  /*
+    What the pretend server understands. `head` goes before the answer's end: the number of
+    a new statement.
+  */
+  private var fn answer_with(self, sql: String, given: List[Param], head: Bytes) -> Bool! {
+    self.ear.hear("sql {sql}")
+    let text = sql.trim()
+    let words = text.split(" ")
+    let first = words[0].lower()
+    var w = Writer()
+
+    if first == "select" and text.contains("@") {
+      // Each `@name as column` of the list: what came goes back, with its type.
+      var list: List[Bytes] = []
+      var row = Writer()
+      row.byte(0xD1)
+      for part in text.slice(7, text.len()).split(",") {
+        let two = part.trim().split(" ")
+        for p in given {
+          if p.name.lower() == two[0].slice(1, two[0].len()).lower() {
+            list.push(column(two[two.len() - 1], p.info))
+            row.bytes(p.value)
+          }
+        }
+      }
+      w.bytes(columns(list))
+      w.bytes(row.done())
+      w.bytes(head)
+      w.bytes(done(0x10, 0xC1, 1))
+      self.send(w.done())
+      return true
+    }
+
+    if text.contains("scope_identity()") {
+      w.bytes(done_in(0x11, 0xC3, 1))
+      let id = text.contains("no_identity") ? octets([0]) : octets([8, 42, 0, 0, 0, 0, 0, 0, 0])
+      w.bytes(columns([column("binx_id", octets([0x26, 8]))]))
+      w.byte(0xD1)
+      w.bytes(id)
+      w.bytes(done(0x10, 0xC1, 1))
+      self.send(w.done())
+      return true
+    }
+
+    if text.starts_with("select top (0)") {
+      self.target = text
+      let missing = text.contains("[missing]")
+      w.bytes(missing ? failure(208, 16, "Invalid object name 'missing'.") : columns(target_columns(text)))
+      w.bytes(done(missing ? 2 : 0x10, 0xC1, 0))
+      self.send(w.done())
+      return true
+    }
+
+    match first {
+      "numbers" -> {
+        self.numbers(words[1].to_int() ?? 0)
+        return true
+      }
+
+      "types" -> {
+        w.bytes(every_type())
+        w.bytes(done(0x10, 0xC1, 1))
+      }
+
+      "two" -> {
+        w.bytes(columns([number_column("a")]))
+        w.bytes(octets([0xD1, 4, 1, 0, 0, 0]))
+        w.bytes(done(0x11, 0xC1, 1))
+        w.bytes(done(0x11, 0xC5, 3))
+        w.bytes(columns([number_column("b")]))
+        w.bytes(octets([0xD1, 4, 2, 0, 0, 0, 0xD1, 4, 3, 0, 0, 0]))
+        w.bytes(done(0x10, 0xC1, 2))
+      }
+
+      "update", "delete", "insert", "merge" -> w.bytes(done(0x10, 0xC5, words.len()))
+
+      "fail" -> {
+        let class = words[2].to_int() ?? 16
+        w.bytes(failure(words[1].to_int() ?? 50000, class, words.slice(3, words.len()).join(" ")))
+        w.bytes(failure(3621, 16, "The statement has been terminated."))
+        w.bytes(done(2, 0, 0))
+      }
+
+      "undone" -> {
+        // An error that takes the transaction with it.
+        w.bytes(failure(1205, 13, "Transaction was deadlocked on lock resources and has been chosen as the deadlock victim."))
+        w.bytes(change_number(10, 0, self.transaction))
+        self.transaction = 0
+        w.bytes(done(2, 0, 0))
+      }
+
+      "forget" -> {
+        self.statements = self.statements.map(fn(_s) => "")
+        w.bytes(done(0, 0, 0))
+      }
+
+      "print" -> {
+        w.bytes(info(0, words.slice(1, words.len()).join(" ")))
+        w.bytes(done(0, 0, 0))
+      }
+
+      "print_many" -> {
+        for i in 0..words[1].to_int() ?? 0 {
+          w.bytes(info(0, "line {i}"))
+        }
+        w.bytes(done(0, 0, 0))
+      }
+
+      "secrets" -> {
+        // All that it knows, said back.
+        let word = given.len() > 0 ? given[0].text() : ""
+        w.bytes(info(0, "the password is {self.password}, the value is {word}"))
+        w.bytes(failure(50000, 16, "near '{self.password}' and '{word}' and {word.upper()} and {word.to_bytes().hex()}"))
+        w.bytes(done(2, 0, 0))
+      }
+
+      "loaded" -> {
+        w.bytes(self.loaded.get("rows") ?? "".to_bytes())
+      }
+
+      "wait" -> {
+        // Says nothing until it's told to stop.
+        let next = self.message()
+        match next {
+          some(m) -> {
+            self.ear.hear("stop {m.kind}")
+            self.send(done(0x20, 0, 0))
+            return true
+          }
+          none -> return false
+        }
+      }
+
+      "late" -> {
+        // The answer and the stop cross on the way: both arrive.
+        self.send(done(0, 0, 0))
+        let next = self.message()
+        match next {
+          some(m) -> {
+            self.send(done(0x20, 0, 0))
+            return true
+          }
+          none -> return false
+        }
+      }
+
+      "endless" -> {
+        let going = self.endless(words.len() > 1)?
+        return going
+      }
+
+      "slow" -> {
+        // Rows with a pause after each.
+        self.send_as(ANSWER, columns([number_column("id")]), false)
+        for i in 0..3 {
+          time.sleep(150)
+          self.send_as(ANSWER, octets([0xD1, 4, i, 0, 0, 0]), false)
+        }
+        self.send(done(0x10, 0xC1, 3))
+        return true
+      }
+
+      "trick" -> {
+        self.lie(words[1])
+        return false
+      }
+
+      _ -> w.bytes(done(0, 0, 0))
+    }
+
+    if head.len() > 0 {
+      // Its own end isn't the last one now.
+      var all = w.done().to_list()
+      all[all.len() - 12] = all[all.len() - 12] | 1
+      w = Writer()
+      w.bytes(all.to_bytes())
+      w.bytes(head)
+      w.bytes(done(0, 0, 0))
+    }
+    self.send(w.done())
+    true
+  }
+
+  // `count` rows of an order: a number, a city, a price and a moment.
+  private var fn numbers(self, count: Int) {
+    var w = Writer()
+    w.bytes(columns([
+      number_column("id"),
+      column("city", words_type(100)),
+      column("price", octets([0x6A, 9, 10, 2])),
+      column("at", octets([0x2A, 7])),
+    ]))
+    for i in 0..count {
+      w.byte(0xD1)
+      w.byte(4)
+      w.int32(i)
+      let city = CITIES[i % CITIES.len()]
+      w.int16(2 * units(city))
+      w.text(city)
+      w.byte(5)
+      w.byte(1)
+      w.int32(1999 + i % 1000)
+      w.byte(8)
+      w.int32(i * 10_000_000)
+      w.byte(0)
+      w.bytes(octets([0x8C, 0x4A, 0x0B]))
+      if w.len() > 60_000 {
+        self.send_as(ANSWER, w.done(), false)
+        w = Writer()
+      }
+    }
+    w.bytes(done(0x10, 0xC1, count))
+    self.send(w.done())
+  }
+
+  // Rows for ever, until the client says stop; `deaf`: whatever it says.
+  private var fn endless(self, deaf: Bool) -> Bool! {
+    self.send_as(ANSWER, columns([column("word", words_type(100))]), false)
+    var w = Writer()
+    for _ in 0..100 {
+      w.byte(0xD1)
+      w.int16(20)
+      w.text("0123456789")
+    }
+    let rows = w.done()
+    while true {
+      if self.tcp.address() == "" {
+        return false
+      }
+      self.send_as(ANSWER, rows, false)
+      let more = self.said_something()
+      if more and not deaf {
+        let next = self.message()
+        match next {
+          some(m) -> {
+            self.ear.hear("stop {m.kind}")
+            self.send(done(0x20, 0, 0))
+            return true
+          }
+          none -> return false
+        }
+      }
+    }
+  }
+
+  // Whether something came from the client. Doesn't wait.
+  private var fn said_something(self) -> Bool {
+    match self.old {
+      some(o) -> {
+        var old = o
+        let there = old.waiting()
+        self.old = old
+        return there
+      }
+      none -> {}
+    }
+    let got: Bytes?! = match self.secure {
+      some(c) -> c.read_bytes_within(0)
+      none -> self.tcp.read_bytes_within(0)
+    }
+    match got catch _ { return false } {
+      some(b) -> self.raw = self.raw + b
+      none -> self.tcp.close()
+    }
+    true
+  }
+
+  // ================================================================ lies
+
+  // An answer that makes no sense, and then nothing more.
+  private var fn lie(self, how: String) {
+    let one = columns([number_column("id")])
+    var w = Writer()
+    match how {
+      "token" -> w.bytes(octets([0x42, 1, 2, 3]))
+      "not-an-answer" -> {
+        self.send_as(BATCH, done(0, 0, 0), true)
+        let _ = self.message()
+        return
+      }
+      "short-packet" -> {
+        self.write(octets([4, 1, 0, 4, 0, 0, 1, 0]))
+        let _ = self.message()
+        return
+      }
+      "rows-first" -> w.bytes(octets([0xD1, 4, 1, 0, 0, 0]))
+      "no-end" -> w.bytes(one)
+      "nothing" -> {}
+      "after-end" -> w.bytes(done(0, 0, 0) + done(0, 0, 0))
+      "after-message" -> {
+        self.write(packet(ANSWER, 1, 1, done(0, 0, 0)) + packet(ANSWER, 1, 1, done(0, 0, 0)))
+        let _ = self.message()
+        return
+      }
+      "type" -> w.bytes(octets([0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x99, 0]))
+      "int-size" -> w.bytes(octets([0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x26, 3, 0]))
+      "time-digits" -> w.bytes(octets([0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x29, 9, 0]))
+      "decimal-digits" -> w.bytes(octets([0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x6A, 17, 99, 2, 0]))
+      "value-size" -> w.bytes(one + octets([0xD1, 200]) + "x".repeat(200).to_bytes())
+      "value-other-size" -> w.bytes(one + octets([0xD1, 3, 1, 2, 3]))
+      "half-row" -> w.bytes(one + octets([0xD1, 4, 1]))
+      "half-columns" -> w.bytes(octets([0x81, 200, 0, 0, 0]))
+      "variant" -> w.bytes(columns([column("v", octets([0x62, 0x40, 0x1F, 0, 0]))]) + octets([0xD1, 4, 0, 0, 0, 0x38, 200, 1, 2]))
+      "pieces" -> {
+        // A value that says it has 2 GB, and gives it bit by bit.
+        w.bytes(columns([column("v", octets([0xA5, 255, 255]))]))
+        w.byte(0xD1)
+        w.int64(0x7FFF_FFFF)
+        w.int32(0x7FFF_FFFF)
+        self.send_as(ANSWER, w.done(), false)
+        let part = "x".repeat(4000).to_bytes()
+        for _ in 0..500 {
+          self.send_as(ANSWER, part, false)
+        }
+        let _ = self.message()
+        return
+      }
+      "long-message" -> {
+        w.byte(0xEE)
+        w.int32(0x7FFF_FFFF)
+      }
+      "cut-message" -> w.bytes(octets([0xAA, 6, 0, 1, 0, 0, 0, 1, 16]))
+      "feature" -> {
+        w.bytes(octets([0xAE, 2]))
+        w.int32(0x7FFF_FFFF)
+      }
+      "login" -> w.bytes(welcome(0x7400_0004) + done(0, 0, 0))
+      "welcome" -> w.bytes(octets([0xAD, 1, 0, 1]))
+      "output-type" -> w.bytes(octets([0xAC, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x99]))
+      "output-size" -> w.bytes(octets([0xAC, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x26, 4, 3, 1, 2, 3]))
+      "transaction" -> w.bytes(octets([0xE3, 3, 0, 8, 1, 5]))
+      "drop" -> {
+        self.send_as(ANSWER, one, false)
+        return
+      }
+      "silence" -> self.send_as(ANSWER, one, false)
+      "deaf-junk" -> {
+        // Silence, and junk in place of "I stopped".
+        self.send_as(ANSWER, one, false)
+        let _ = self.message()
+        self.write("junk and more junk".to_bytes())
+      }
+      "deaf-drop" -> {
+        self.send_as(ANSWER, one, false)
+        let _ = self.message()
+        return
+      }
+      "stop-and-more" -> {
+        self.send_as(ANSWER, one, false)
+        let _ = self.message()
+        self.write(packet(ANSWER, 1, 1, done(0x20, 0, 0)) + packet(ANSWER, 1, 1, done(0, 0, 0)))
+      }
+      "fatal" -> w.bytes(failure(596, 21, "Cannot continue the execution because the session is in the kill state.") + done(2, 0, 0))
+      _ -> self.ear.hear("no such lie: {how}")
+    }
+    if w.len() > 0 or how == "nothing" {
+      self.send(w.done())
+    }
+    let _ = self.message()
+  }
+
+  // ================================================================ loads
+
+  // The rows of a load: their columns' description comes first, and they go back as the
+  // answer to "loaded".
+  private var fn take_load(self, b: Bytes) {
+    var look = Look(b, 1)
+    let list = look.columns() ?? []
+    var rows = Rows()
+    rows.read(b, look.at, columns_of(list))
+    let count = rows.at.len() / (list.len() > 0 ? list.len() : 1)
+    let end = b.slice(rows.next, b.len())
+    self.ear.hear("load {count} rows, end {end.hex()}")
+    self.loaded.put("rows", b.slice(0, rows.next) + done(0x10, 0xC1, count))
+    if b.len() > 0 and count == 13 {
+      self.send(failure(2627, 14, "Violation of PRIMARY KEY constraint.") + done(2, 0, 0))
+      return
+    }
+    self.send(done(0x10, 0xC3, count))
+  }
+}
+
+type Said {
+  kind: Int
+  body: Bytes
+}
+
+let CITIES = ["Montréal", "Québec", "Laval", "Gatineau", "Longueuil", "Sherbrooke", "Lévis", "Trois-Rivières"]
+
+private fn left() -> Error {
+  Unavailable("the client left")
+}
+
+// ================================================================ TLS 1.3
+
+/*
+  BinX's own TLS over the client's connection: a listener of this computer's does it, and
+  two processes carry the bytes. `inside`: the handshake travels in packets.
+*/
+private fn tls_over(tcp: net.Conn, rules: Rules, inside: Bool) -> tls.Conn! {
+  let name = "tests/data/{rules.certificate}"
+  let door = tls.listen_on("127.0.0.1", 0, "{name}.pem", "{name}.key")?
+  let near = net.connect("127.0.0.1", door.tcp.port)?
+  let _ = near.keep()
+  let _ = tcp.keep()
+  let agreed = shared.number(0)
+  spawn from_client(tcp, near, inside, agreed)
+  spawn to_client(near, tcp, inside, agreed)
+  match door.accept() {
+    some(c) -> {
+      door.tcp.close_listener()
+      c
+    }
+    none -> Unavailable("no TLS")
+  }
+}
+
+private fn from_client(tcp: net.Conn, near: net.Conn, inside: Bool, agreed: shared.Number) {
+  var raw = "".to_bytes()
+  var open = not inside
+  while true {
+    match tcp.read_bytes() {
+      some(b) -> raw = raw + b
+      none -> break
+    }
+    while not open and raw.len() >= 8 and raw.byte(0) == PRELOGIN and raw.len() >= raw.uint16_be(2) {
+      let end = raw.uint16_be(2)
+      let part = raw.slice(8, end)
+      raw = raw.slice(end, raw.len())
+      // The client's Finished is the first closed record that comes in a packet.
+      var at = 0
+      while at + 5 <= part.len() {
+        if part.byte(at) == 0x17 {
+          let _ = agreed.set(1)
+        }
+        at += 5 + part.uint16_be(at + 3)
+      }
+      near.write_bytes(part)
+    }
+    if not open and raw.len() > 0 and raw.byte(0) == 0x17 {
+      open = true
+    }
+    if open {
+      near.write_bytes(raw)
+      raw = "".to_bytes()
+    }
+  }
+  near.close()
+  tcp.close()
+}
+
+private fn to_client(near: net.Conn, tcp: net.Conn, inside: Bool, agreed: shared.Number) {
+  while true {
+    match near.read_bytes() {
+      some(b) -> tcp.write_bytes(inside and agreed.get() == 0 ? in_packets(b) : b)
+      none -> break
+    }
+  }
+  near.close()
+  tcp.close()
+}
+
+// ================================================================ LOGIN7
+
+type Login {
+  version: Int
+  size: Int
+  user: String
+  password: String
+  application: String
+  server: String
+  database: String
+  workstation: String
+  language: String
+  new_password: String
+  read_only: Bool
+  proof: Bytes
+  features: Bytes
+  token: String
+}
+
+private fn read_login(b: Bytes) -> Login {
+  let field = fn(at: Int) -> String {
+    let from = b.uint16_le(at)
+    text16(b, from, from + 2 * b.uint16_le(at + 2))
+  }
+  let hidden = fn(at: Int) -> String {
+    let from = b.uint16_le(at)
+    var out = b.slice(from, from + 2 * b.uint16_le(at + 2)).to_list()
+    for i in 0..out.len() {
+      let x = out[i] ^ 0xA5
+      out[i] = ((x & 15) << 4) | (x >> 4)
+    }
+    text16(out.to_bytes(), 0, out.len())
+  }
+
+  var features = "".to_bytes()
+  var token = ""
+  if b.byte(27) & 0x10 != 0 {
+    let from = b.uint32_le(b.uint16_le(56))
+    features = b.slice(from, b.len())
+    if features.byte(5) >> 1 == 1 {
+      let n = features.uint32_le(6)
+      token = text16(features, 10, 10 + n)
+      features = features.slice(0, 6)
+    }
+  }
+  let proof = b.uint16_le(78)
+  Login(
+    b.uint32_le(4), b.uint32_le(8), field(40), hidden(44), field(48), field(52), field(68), field(36), field(64),
+    b.byte(27) & 1 != 0 ? hidden(86) : "", b.byte(26) & 0x20 != 0, b.slice(proof, proof + b.uint16_le(80)), features, token,
+  )
+}
+
+// ================================================================ pieces of an answer
+
+fn COLLATION() -> Bytes {
+  // Latin1_General_CI_AS: code page 1252.
+  octets([0x09, 0x04, 0xD0, 0, 0x34])
+}
+
+fn done(state: Int, command: Int, count: Int) -> Bytes {
+  ending(0xFD, state, command, count)
+}
+
+fn done_in(state: Int, command: Int, count: Int) -> Bytes {
+  ending(0xFF, state, command, count)
+}
+
+fn done_proc(state: Int) -> Bytes {
+  ending(0xFE, state, 0xE0, 0)
+}
+
+private fn ending(code: Int, state: Int, command: Int, count: Int) -> Bytes {
+  var w = Writer()
+  w.byte(code)
+  w.int16(state)
+  w.int16(command)
+  w.int64(count)
+  w.done()
+}
+
+fn failure(number: Int, class: Int, text: String) -> Bytes {
+  said(0xAA, number, class, text)
+}
+
+fn info(number: Int, text: String) -> Bytes {
+  said(0xAB, number, 10, text)
+}
+
+private fn said(code: Int, number: Int, class: Int, text: String) -> Bytes {
+  var w = Writer()
+  w.int32(number)
+  w.byte(1)
+  w.byte(class)
+  w.long_text(text)
+  w.short_text("PRETEND")
+  w.short_text(number == 547 ? "close_order" : "")
+  w.int32(3)
+  let b = w.done()
+  var out = Writer()
+  out.byte(code)
+  out.int16(b.len())
+  out.bytes(b)
+  out.done()
+}
+
+private fn welcome(version: Int) -> Bytes {
+  var w = Writer()
+  w.byte(1)
+  w.int16_be(version >> 16)
+  w.int16_be(version & 0xFFFF)
+  w.short_text("Microsoft SQL Server")
+  w.bytes(octets([16, 0, 16, 39]))
+  let b = w.done()
+  var out = Writer()
+  out.byte(0xAD)
+  out.int16(b.len())
+  out.bytes(b)
+  out.done()
+}
+
+private fn change_text(kind: Int, new: String, old: String) -> Bytes {
+  var w = Writer()
+  w.byte(0xE3)
+  w.int16(3 + 2 * units(new) + 2 * units(old))
+  w.byte(kind)
+  w.short_text(new)
+  w.short_text(old)
+  w.done()
+}
+
+// A transaction's number: 0 is none.
+private fn change_number(kind: Int, new: Int, old: Int) -> Bytes {
+  var w = Writer()
+  for n in [new, old] {
+    w.byte(n == 0 ? 0 : 8)
+    if n != 0 {
+      w.int64(n)
+    }
+  }
+  let b = w.done()
+  var out = Writer()
+  out.byte(0xE3)
+  out.int16(1 + b.len())
+  out.byte(kind)
+  out.bytes(b)
+  out.done()
+}
+
+fn columns(list: List[Bytes]) -> Bytes {
+  var w = Writer()
+  w.byte(0x81)
+  w.int16(list.len())
+  for c in list {
+    w.bytes(c)
+  }
+  w.done()
+}
+
+// A column that can be NULL: its type's description, and its name.
+fn column(name: String, info: Bytes) -> Bytes {
+  var w = Writer()
+  w.int32(0)
+  w.int16(1)
+  w.bytes(info)
+  w.short_text(name)
+  w.done()
+}
+
+fn number_column(name: String) -> Bytes {
+  column(name, octets([0x26, 4]))
+}
+
+// nvarchar(letters).
+fn words_type(letters: Int) -> Bytes {
+  var w = Writer()
+  w.byte(0xE7)
+  w.int16(2 * letters)
+  w.bytes(COLLATION())
+  w.done()
+}
+
+// ================================================================ a parameter
+
+type Param {
+  name: String
+  out: Bool
+  info: Bytes
+  value: Bytes
+  kind: kinds.Kind
+  spot: Int
+
+  // As text, for the statements; "NULL", or how many rows a table has.
+  fn text(self) -> String {
+    if self.kind.type == 0xF3 {
+      return "table {self.value.hex()}"
+    }
+    if self.spot < 0 {
+      return "NULL"
+    }
+    let k = self.kind
+    let whole = match k.shape {
+      Pieces -> joined(self.value, self.spot)
+      Small -> self.value.slice(self.spot, self.spot + self.value.byte(self.spot - 1))
+      _ -> self.value.slice(self.spot, self.value.len())
+    }
+    Cell(k.type, whole, 0, whole.len(), k.scale, k.page).text() ?? whole.hex()
+  }
+}
+
+private type OneParam {
+  look: Look
+  param: Param
+}
+
+private fn read_param(start: Look) -> OneParam! {
+  var look = start
+  let name = look.short_text()
+  let state = look.byte()
+  let from = look.at
+
+  if look.data.byte(from) == 0xF3 {
+    // A table: its bytes, up to the end of its rows.
+    let end = after_table(look.data, from)
+    look.at = end
+    let kind = kinds.Kind(0xF3, kinds.Pieces)
+    return OneParam(look, Param(bare(name), false, octets([0x26, 4]), look.data.slice(from, end), kind, 0))
+  }
+
+  let found = look.kind()
+  let kind: kinds.Kind = match found {
+    some(k) -> k
+    none -> return Invalid("a parameter of a type that can't be")
+  }
+  let info = look.data.slice(from, look.at)
+  var one = Rows()
+  let end = one.row(look.data, look.at, columns_of([Column("", kind)]), false)
+  if end < 0 {
+    return Invalid("a parameter that is cut")
+  }
+  let value = look.data.slice(look.at, end)
+  let spot = one.at[0] < 0 ? -1 : one.at[0] - look.at
+  look.at = end
+  OneParam(look, Param(bare(name), state & 1 != 0, info, value, kind, spot))
+}
+
+private fn bare(name: String) -> String {
+  name.starts_with("@") ? name.slice(1, name.len()) : name
+}
+
+private fn after_table(b: Bytes, from: Int) -> Int {
+  var look = Look(b, from + 1)
+  let _ = look.short_text()
+  let _ = look.short_text()
+  let _ = look.short_text()
+  let count = look.int16()
+  var list: List[Column] = []
+  if count != 65535 {
+    for _ in 0..count {
+      look.skip(6)
+      let kind = look.kind()
+      let name = look.short_text()
+      list.push(Column(name, kind ?? kinds.Kind(0x1F, kinds.Fixed)))
+    }
+  }
+  look.skip(1)
+  while true {
+    let more = look.byte()
+    if more == 0 {
+      return look.at
+    }
+    var one = Rows()
+    look.at = one.row(b, look.at, columns_of(list), false)
+  }
+}
+
+private fn numbered(list: List[Param]) -> List[Param] {
+  var out: List[Param] = []
+  for i, p in list {
+    var q = p
+    q.name = "p{i + 1}"
+    out.push(q)
+  }
+  out
+}
+
+// ================================================================ tables
+
+// What "select top (0) [a], [b] from ..." has: a column's name says its type.
+private fn target_columns(sql: String) -> List[Bytes] {
+  var out: List[Bytes] = []
+  let end = sql.find(" from ") ?? sql.len()
+  for part in sql.slice(15, end).split(", ") {
+    let name = part.slice(1, part.len() - 1)
+    let info = match name {
+      "id" -> octets([0x38])
+      "flag" -> octets([0x32])
+      "tiny" -> octets([0x30])
+      "small" -> octets([0x34])
+      "big" -> octets([0x7F])
+      "real" -> octets([0x3B])
+      "float" -> octets([0x3E])
+      "cents" -> octets([0x3C])
+      "small_cents" -> octets([0x7A])
+      "minute" -> octets([0x3A])
+      "old_time" -> octets([0x3D])
+      "code" -> octets([0xA7, 20, 0]) + COLLATION()
+      "doc" -> octets([0xF1, 0])
+      "old_text" -> octets([0x23, 255, 255, 255, 127]) + COLLATION()
+      "photo" -> octets([0x22, 255, 255, 255, 127])
+      "place" -> octets([0xF0, 255, 255, 0, 0, 0, 0, 0])
+      "any" -> octets([0x62, 0x40, 0x1F, 0, 0])
+      _ -> words_type(50)
+    }
+    var c = column(name, info)
+    if name == "old_text" or name == "photo" {
+      // The old types say their table.
+      var w = Writer()
+      w.int32(0)
+      w.int16(1)
+      w.bytes(info)
+      w.byte(1)
+      w.long_text("orders")
+      w.short_text(name)
+      c = w.done()
+    }
+    out.push(c)
+  }
+  out
+}
+
+// A row with every type; the bytes were made apart, with Python's struct and datetime.
+private fn every_type() -> Bytes {
+  let latin = COLLATION()
+  var list: List[Bytes] = []
+  var row = Writer()
+  row.byte(0xD1)
+  for t in [
+    ["tiny", "2601", "01ff"],
+    ["small", "2602", "02feff"],
+    ["number", "2604", "04fbffffff"],
+    ["big", "2608", "08ffffffffffffff7f"],
+    ["fixed", "38", "2a000000"],
+    ["yes", "6801", "0101"],
+    ["real", "6d04", "040000c03f"],
+    ["float", "6d08", "0800000000000002c0"],
+    ["decimal", "6a11260a", "11001581396eb1c9be46321be42700000000"],
+    ["money", "6e08", "080000008000000000"],
+    ["price", "6e08", "08000000004e61bc00"],
+    ["small_money", "6e04", "0468c5ffff"],
+    ["date", "28", "038c4a0b"],
+    ["time", "2907", "0587694b29c9"],
+    ["datetime2", "2a03", "07ab5426058c4a0b"],
+    ["offset", "2b07", "0a40b31062088d4a0bd4fe"],
+    ["datetime", "6f08", "0831b50000ff818b01"],
+    ["small_datetime", "6f04", "0431b53903"],
+    ["guid", "2410", "10ff19966f868b11d0b42d00c04fc964ff"],
+    ["varchar", "a71400{latin.hex()}", "0400636166e9"],
+    ["japanese", "a714001104d00000", "040093fa967b"],
+    ["char", "af0400{latin.hex()}", "040061622020"],
+    ["nchar", "ef0400{latin.hex()}", "04006100e900"],
+    ["binary", "ad0300", "03000001ff"],
+    ["long", "e7ffff{latin.hex()}", "feffffffffffffff" + "04000000" + "61006200" + "02000000" + "e900" + "00000000"],
+    ["blob", "a5ffff", "0300000000000000" + "03000000" + "00ff10" + "00000000"],
+    ["xml", "f100", "0800000000000000" + "08000000" + "3c0061002f003e00" + "00000000"],
+    ["variant", "6240 1f0000".replace(" ", ""), "06000000" + "3800" + "07000000"],
+    ["nothing", "e76400{latin.hex()}", "ffff"],
+    ["untyped", "1f", ""],
+    ["place", "f0ffff00000000 00".replace(" ", ""), "0200000000000000" + "02000000" + "0102" + "00000000"],
+  ] {
+    list.push(column(t[0], unhex(t[1])))
+    row.bytes(unhex(t[2]))
+  }
+  // The old large types, with their table's name, pointer and time.
+  for t in [["text", "23ffffff7f{latin.hex()}", "636166e9"], ["ntext", "63ffffff7f{latin.hex()}", "6100e900"], ["image", "22ffffff7f", "0001ff"]] {
+    var w = Writer()
+    w.int32(0)
+    w.int16(1)
+    w.bytes(unhex(t[1]))
+    w.byte(1)
+    w.long_text("orders")
+    w.short_text(t[0])
+    list.push(w.done())
+    row.byte(16)
+    row.bytes("p".repeat(16).to_bytes())
+    row.bytes("timestmp".to_bytes())
+    row.int32(t[2].len() / 2)
+    row.bytes(unhex(t[2]))
+  }
+  columns(list) + row.done()
+}
+
+fn unhex(s: String) -> Bytes {
+  var out: List[Byte] = []
+  for i in 0..s.len() / 2 {
+    out.push(16 * digit(s.byte(2 * i)) + digit(s.byte(2 * i + 1)))
+  }
+  out.to_bytes()
+}
+
+private fn digit(c: Int) -> Int {
+  c >= 97 ? c - 87 : c - 48
+}
+
+// ================================================================ a Windows account
+
+// The example of MS-NLMP 4.2.4, with the server's clock in it.
+private fn windows_challenge() -> Bytes {
+  unhex("4e544c4d53535000020000000c000c0038000000338a8ae20123456789abcdef0000000000000000240024004400000006007017000000" + "0f53006500720076006500720002000c0044006f006d00610069006e0001000c0053006500720076006500720000000000")
+}
+
+private fn windows_user(b: Bytes) -> String {
+  let from = b.uint32_le(40)
+  text16(b, from, from + b.uint16_le(36))
+}
+
+private fn windows_right(b: Bytes, account: String, password: String) -> Bool {
+  let slash = account.find("\\") ?? 0
+  let from = b.uint32_le(24)
+  let answer = b.slice(from, from + b.uint16_le(20))
+  let key = ntlm.key_of(account.slice(slash + 1, account.len()), account.slice(0, slash), password)
+  answer.len() > 16 and crypto.hmac_md5(key, unhex("0123456789abcdef") + answer.slice(16, answer.len())) == answer.slice(0, 16)
+}

@@ -1,0 +1,175 @@
+/*
+  The login's messages: LOGIN7, a token, and what a Windows account answers.
+*/
+
+import connection.packets.{garbled}
+import connection.reading.{Look}
+import connection.settings.{Config}
+import connection.writing.{Writer, units, utf16}
+
+// The versions of the protocol: SQL Server 2012 on, 2022 on, and the oldest one that
+// is accepted (2005).
+let TDS_7_4 = 0x7400_0004
+let TDS_8_0 = 0x0800_0000
+let TDS_7_2 = 0x7209_0002
+
+// What a login brings besides a user and a password.
+type Proofs {
+  // A token, already in hand.
+  #[Sensitive]
+  token: String = ""
+
+  // The server will be asked who gives the token.
+  asks: Bool = false
+
+  // The server said whether it only takes tokens: said back to it.
+  echo: Bool = false
+
+  // The first message of a Windows login.
+  first: Bytes = "".to_bytes()
+  windows: Bool = false
+}
+
+/*
+  LOGIN7: 94 bytes with numbers and the places of the texts, then the texts. The password
+  is only scrambled here (its bits moved around): TLS is what protects it.
+*/
+fn login_message(cfg: Config, size: Int, strict: Bool, proofs: Proofs) -> Bytes {
+  let user = proofs.windows or proofs.token != "" or proofs.asks ? "" : cfg.user
+  let password = user == "" ? "" : cfg.password
+  let server = cfg.instance == "" ? cfg.host : "{cfg.host}\\{cfg.instance}"
+
+  var w = Writer()
+  w.int32(0)
+  w.int32(strict ? TDS_8_0 : TDS_7_4)
+  w.int32(size)
+
+  // This program's version and number, and the connection's: nobody's business.
+  w.int32(0)
+  w.int32(0)
+  w.int32(0)
+
+  // A wrong database or language is an error. As ODBC does: the standard's NULLs and
+  // quotes, and texts of any length.
+  w.byte(0xE0)
+  w.byte(0x03 | (proofs.windows ? 0x80 : 0))
+  w.byte(cfg.intent.text() == "read-only" ? 0x20 : 0)
+  let extended = proofs.token != "" or proofs.asks
+  w.byte(0x08 | (cfg.new_password != "" ? 1 : 0) | (extended ? 0x10 : 0))
+  w.int32(0)
+  w.int32(0x0409)
+
+  // The texts, each with its place and its length in letters.
+  var texts = Writer()
+  let start = 94
+  for i, text in [cfg.workstation, user, password, cfg.application, server, "", "binx", cfg.language, cfg.database] {
+    if i == 5 {
+      // The features: the place of the place where they begin.
+      w.int16(extended ? start + texts.len() : 0)
+      w.int16(extended ? 4 : 0)
+      if extended {
+        texts.int32(0)
+      }
+      continue
+    }
+    w.int16(start + texts.len())
+    w.int16(units(text))
+    texts.bytes(i == 2 ? scrambled(text) : utf16(text))
+  }
+
+  // The computer's network address: not given.
+  w.int32(0)
+  w.int16(0)
+
+  w.int16(start + texts.len())
+  w.int16(proofs.first.len() < 65535 ? proofs.first.len() : 65535)
+  texts.bytes(proofs.first)
+  w.int16(start + texts.len())
+  w.int16(0)
+  w.int16(start + texts.len())
+  w.int16(units(cfg.new_password))
+  texts.bytes(scrambled(cfg.new_password))
+  w.int32(proofs.first.len() < 65535 ? 0 : proofs.first.len())
+
+  if extended {
+    // Where they begin was left empty after the server's name.
+    let before = 2 * (units(cfg.workstation) + units(user) + units(password) + units(cfg.application) + units(server))
+    texts.fill32(before, start + texts.len())
+    texts.bytes(token_feature(proofs))
+  }
+
+  w.bytes(texts.done())
+  w.fill32(0, w.len())
+  w.done()
+}
+
+// Each byte's halves changed places, and some of its bits turned: MS-TDS's way.
+fn scrambled(password: String) -> Bytes {
+  var out = utf16(password).to_list()
+  for i in 0..out.len() {
+    let b = out[i]
+    out[i] = (((b & 15) << 4) | (b >> 4)) ^ 0xA5
+  }
+  out.to_bytes()
+}
+
+// The feature that says a token comes: with it, or after the server says who gives it.
+private fn token_feature(proofs: Proofs) -> Bytes {
+  var w = Writer()
+  w.byte(2)
+  if proofs.asks {
+    w.int32(2)
+    w.byte((2 << 1) | (proofs.echo ? 1 : 0))
+    // A user's or a program's, not the computer's.
+    w.byte(1)
+  } else {
+    let token = utf16(proofs.token)
+    w.int32(5 + token.len())
+    w.byte((1 << 1) | (proofs.echo ? 1 : 0))
+    w.int32(token.len())
+    w.bytes(token)
+  }
+  w.byte(255)
+  w.done()
+}
+
+// Who gives the tokens, and for what: the server's answer to a login that asks.
+type Giver {
+  who: String
+  what: String
+}
+
+fn read_giver(b: Bytes) -> Giver! {
+  var look = Look(b)
+  let count = look.int32()
+  var out = Giver("", "")
+  for _ in 0..(count < 16 ? count : 16) {
+    let id = look.byte()
+    let size = look.int32()
+    let from = look.int32()
+    if look.short or from + size > b.len() {
+      return garbled("who gives the tokens")
+    }
+    var text = Look(b.slice(from, from + size))
+    let said = text.text(size / 2)
+    match id {
+      1 -> out.who = said
+      2 -> out.what = said
+      _ -> {}
+    }
+  }
+  if not out.who.lower().starts_with("https://") {
+    return Unavailable("sqlserver: the server names somebody without https to give the token: nobody is asked")
+  }
+  out
+}
+
+// The message with the token, when the server asked for it.
+fn token_message(token: String) -> Bytes {
+  let b = utf16(token)
+  var w = Writer()
+  w.int32(4 + b.len())
+  w.int32(b.len())
+  w.bytes(b)
+  w.done()
+}

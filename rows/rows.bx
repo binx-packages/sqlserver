@@ -1,0 +1,123 @@
+/*
+  A row, its columns read by name.
+*/
+
+import time
+import rows.blocks.{Block}
+import rows.cells.{shown}
+
+/*
+  One row of a result. Read its columns by name: `row.string("name")`. Each gives
+  none for NULL. Asking for a column that isn't there, or for a number where there's a
+  name, is a mistake in the program, and stops it.
+*/
+type Row {
+  block: Block
+  number: Int
+
+  // The column `name` as text, whatever it holds.
+  fn string(self, name: String) -> String? {
+    let c = self.position(name)
+    let p = self.block.spot(self.number, c)
+    p < 0 ? none : self.block.string_at(p, c) ?? not_text(self.block, c)
+  }
+
+  fn int(self, name: String) -> Int? {
+    let c = self.position(name)
+    let p = self.block.spot(self.number, c)
+    p < 0 ? none : self.block.int_at(p, c) ?? not_int(self.block, c)
+  }
+
+  fn float(self, name: String) -> Float? {
+    let c = self.position(name)
+    let p = self.block.spot(self.number, c)
+    p < 0 ? none : self.block.float_at(p, c) ?? not_float(self.block, c)
+  }
+
+  // Exact: for money and decimal.
+  fn decimal(self, name: String) -> Decimal? {
+    let c = self.position(name)
+    let p = self.block.spot(self.number, c)
+    p < 0 ? none : self.block.decimal_at(p, c) ?? not_decimal(self.block, c)
+  }
+
+  // A bit, or a number or a text that is 0 or 1.
+  fn bool(self, name: String) -> Bool? {
+    let c = self.position(name)
+    let p = self.block.spot(self.number, c)
+    p < 0 ? none : self.block.bool_at(p, c) ?? not_bool(self.block, c)
+  }
+
+  // A binary column as it is; any other as the bytes of its text.
+  fn bytes(self, name: String) -> Bytes? {
+    let c = self.position(name)
+    let p = self.block.spot(self.number, c)
+    p < 0 ? none : self.block.bytes_at(p, c)
+  }
+
+  // A date or a moment. One without an offset is read as UTC.
+  fn timestamp(self, name: String) -> time.Time? {
+    let c = self.position(name)
+    let p = self.block.spot(self.number, c)
+    p < 0 ? none : self.block.time_at(p, c) ?? not_time(self.block, c)
+  }
+
+  // The names of the row's columns, in order.
+  fn columns_of(self) -> List[String] {
+    self.block.columns_of()
+  }
+
+  // The column's type, as SQL calls it: "nvarchar", "decimal".
+  fn type_of(self, name: String) -> String {
+    self.block.cols.type_name(self.position(name))
+  }
+
+  private fn position(self, name: String) -> Int {
+    let at = self.block.place(name)
+    if at < 0 {
+      panic("sqlserver: no column {shown(name)} in this row (its columns: {self.columns_of().map(fn(n) => shown(n)).join(", ")})")
+    }
+    at
+  }
+}
+
+// The rows of some blocks, one by one.
+fn rows_of(blocks: List[Block]) -> List[Row] {
+  var out: List[Row] = []
+  for b in blocks {
+    for i in 0..b.size() {
+      out.push(Row(b, i))
+    }
+  }
+  out
+}
+
+// A value that isn't what the program asked for stops it. The message says the
+// column's type and never the value, which could be a secret.
+private fn said(b: Block, column: Int, want: String) -> String {
+  "sqlserver: column {shown(b.cols.name(column))} holds {b.cols.type_name(column)} that isn't {want}"
+}
+
+private fn not_text(b: Block, column: Int) -> String {
+  panic(said(b, column, "text (read it with row.bytes)"))
+}
+
+private fn not_int(b: Block, column: Int) -> Int {
+  panic(said(b, column, "an Int"))
+}
+
+private fn not_float(b: Block, column: Int) -> Float {
+  panic(said(b, column, "a Float"))
+}
+
+private fn not_decimal(b: Block, column: Int) -> Decimal {
+  panic(said(b, column, "a Decimal"))
+}
+
+private fn not_bool(b: Block, column: Int) -> Bool {
+  panic(said(b, column, "a Bool (0 or 1)"))
+}
+
+private fn not_time(b: Block, column: Int) -> time.Time {
+  panic(said(b, column, "a time that BinX can hold (1677 to 2262)"))
+}

@@ -1,0 +1,199 @@
+/*
+  A message to the server and its answer: who may use the connection, the time limit,
+  and stopping what runs.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.packets.{ATTENTION, BATCH, CALL, Incoming, garbled, packet, send_message}
+import connection.tracing.{trace_done, trace_failed, trace_start}
+import connection.writing.{empty}
+import pool.lending.{borrow_for, give_back_after, lent_out}
+import queries.answers.{Outcome, Reader, Taker, skip_to_stop}
+import queries.requests.{batch, question}
+import rows.values.{Value}
+
+// What a connection is doing (`live.busy`). Two processes with copies of one connection
+// see the same, so one can't read the other's answer, and one can stop what the other
+// waits for.
+let IDLE = 0
+let WAITING = 1
+let STOPPING = 2
+let SENDING = 3
+
+// How long the server has to say that it stopped.
+let STOP_MS = 5000
+
+extend Conn {
+  /*
+    A statement with its values, on this connection or on one of the pool's. Without
+    values it goes as it is; with them, through sp_executesql: the SQL, the values' types,
+    and the values, each apart.
+  */
+  @sql(sql)
+  fn ran(self, sql: String, values: List[Value]) -> Outcome! {
+    self.with_one(fn(c) => c.ran_here(sql, values, none))
+  }
+
+  @sql(sql)
+  fn ran_here(self, sql: String, values: List[Value], taker: Taker?) -> Outcome! {
+    let token = trace_start(self, sql)
+    let kind = values.len() == 0 ? BATCH : CALL
+    let body: Bytes! = values.len() == 0 ? batch(self, sql) : question(self, sql, values)
+    let out: Outcome! = match body {
+      ok(b) -> self.hiding(values).asked(kind, b, taker)
+      err(e) -> e
+    }
+    match out {
+      ok(o) -> trace_done(self, token, o.count())
+      err(e) -> trace_failed(self, token, e)
+    }
+    out
+  }
+
+  // Runs `work` on this connection, or on one of the pool's.
+  fn with_one[T](self, work: fn(Conn) -> T!) -> T! {
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        let out: T! = work(c)
+        match out {
+          err(e) -> give_back_after(c, box, e)
+          _ -> lent_out(c, box)
+        }
+        out
+      }
+      _ -> work(self)
+    }
+  }
+
+  // This connection, which also hides the values marked secret.
+  fn hiding(self, values: List[Value]) -> Conn {
+    var c = self
+    for v in values {
+      if v.hidden {
+        c.secrets.push(v.words())
+      }
+    }
+    c
+  }
+
+  @sql(sql)
+  fn inserted(self, sql: String, values: List[Value]) -> Int! {
+    // In the same message, and so in the same scope: what a trigger inserted isn't it.
+    let out = self.ran(sql + INSERTED, values)?
+    let n = out.results.len()
+    n == 0 ? 0 : out.results[n - 1].rows()[0].int("binx_id") ?? 0
+  }
+
+  // ================================================================ one message
+
+  /*
+    Sends a message and reads its whole answer. When it takes too long, or gives more than
+    is allowed, the server is told to stop, and the connection can be used again.
+  */
+  fn asked(self, kind: Int, body: Bytes, taker: Taker?) -> Outcome! {
+    let live = self.live
+    if not live.busy.swap(IDLE, SENDING) {
+      return Conflict("sqlserver: this connection is in the middle of another question, of another process or of the function that reads this one's rows: each process takes its own from a pool (db.acquire())")
+    }
+
+    let deadline = after(self.cfg.query_timeout)
+    let reset = live.reset.swap(1, 0)
+    send_message(self.link, kind, body, self.server.packet_size, reset, deadline) catch e {
+      // It closed the connection: half a message may have gone.
+      let _ = live.busy.set(IDLE)
+      return e
+    }
+    let _ = live.busy.set(WAITING)
+    self.answered(Reader(self, Incoming(self.link, deadline, taken(taker) ? 0 : self.cfg.max_answer), taker))
+  }
+
+  // The answer to a load, whose rows are sent.
+  fn answer_of_load(self) -> Outcome! {
+    let _ = self.live.busy.set(WAITING)
+    self.answered(Reader(self, Incoming(self.link, after(self.cfg.query_timeout), self.cfg.max_answer), none))
+  }
+
+  // The answer to what was sent.
+  private fn answered(self, start: Reader) -> Outcome! {
+    let live = self.live
+    var reader = start
+    reader.read() catch e {
+      self.stop_after(reader.wire, e)
+      let _ = live.busy.set(IDLE)
+      return e
+    }
+
+    // Somebody asked to stop it in the meantime: the server answers that too.
+    var wire = reader.wire
+    if not live.busy.swap(WAITING, IDLE) and not reader.stopped {
+      wire = skip_to_stop(wire, after(STOP_MS)) catch e {
+        self.link.shut()
+        let _ = live.busy.set(IDLE)
+        return e
+      }
+    }
+    if wire.raw.len() > 0 {
+      self.link.shut()
+    }
+    let _ = live.busy.set(IDLE)
+    if wire.raw.len() > 0 {
+      return garbled("something after the end of an answer")
+    }
+
+    match reader.error {
+      some(e) -> {
+        if is_broken(e) {
+          self.link.shut()
+        }
+        return e
+      }
+      none -> {}
+    }
+    if reader.stopped {
+      return Unavailable("sqlserver: the statement was stopped before its end", {"cancelled": "yes"})
+    }
+    reader.out
+  }
+
+  /*
+    After a failure in the middle of an answer: asks the server to stop, and reads until
+    it says that it did. When it doesn't, the connection ends.
+  */
+  private fn stop_after(self, wire: Incoming, e: Error) {
+    if is_broken(e) {
+      self.link.shut()
+      return
+    }
+    let deadline = after(STOP_MS)
+    if self.live.busy.swap(WAITING, STOPPING) {
+      // (One that can't be sent closes the connection, and then nothing comes.)
+      self.link.send(packet(ATTENTION, 1, 1, empty()), deadline) catch _ {}
+    }
+    let rest = skip_to_stop(wire, deadline) catch _ {
+      self.link.shut()
+      return
+    }
+    if rest.raw.len() > 0 {
+      self.link.shut()
+    }
+  }
+}
+
+private fn is_broken(e: Error) -> Bool {
+  match e.fields["broken"] {
+    some(_) -> true
+    none -> false
+  }
+}
+
+private fn taken(t: Taker?) -> Bool {
+  match t {
+    some(_) -> true
+    none -> false
+  }
+}
+
+// After an INSERT: the number that its identity column made.
+let INSERTED = "\n; select cast(scope_identity() as bigint) as binx_id"

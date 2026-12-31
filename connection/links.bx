@@ -1,0 +1,88 @@
+/*
+  The way to a server: plain TCP, TLS, or a pool's process. Sending, and
+  reading what comes by a deadline.
+*/
+
+import net
+import tls
+import connection.deadlines.{left_until}
+import pool.pooling.{Ask}
+
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+  Pooled(box: Channel[Ask])
+
+  fn encrypted(self) -> Bool {
+    match self {
+      Secure(_) -> true
+      _ -> false
+    }
+  }
+
+  // Sends `data` by `deadline` (a time.now_ms() moment; 0 for none), or
+  // fails: the connection is broken, or the server stopped reading.
+  fn send(self, data: Bytes, deadline: Int) -> ! {
+    let sent = self.write(data, deadline) catch _ {
+      // Half a message may have gone: nothing can follow it.
+      self.shut()
+      return Unavailable("sqlserver: the server didn't take the message in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+    }
+    if not sent {
+      return Unavailable("sqlserver: the connection is closed", {"broken": "yes"})
+    }
+  }
+
+  private fn write(self, data: Bytes, deadline: Int) -> Bool! {
+    match self {
+      Plain(c) -> deadline > 0 ? c.write_bytes_within(data, left_until(deadline))? : c.write_bytes(data)
+      Secure(c) -> deadline > 0 ? c.write_bytes_within(data, left_until(deadline))? : c.write_bytes(data)
+      Pooled(_) -> false
+    }
+  }
+
+  // The next bytes from the server: none when it closed the connection.
+  // Unavailable once `deadline` passed.
+  fn recv(self, deadline: Int) -> Bytes?! {
+    let got: Bytes?! = match self {
+      Plain(c) -> deadline > 0 ? c.read_bytes_within(left_until(deadline)) : c.read_bytes()
+      Secure(c) -> deadline > 0 ? c.read_bytes_within(left_until(deadline)) : c.read_bytes()
+      Pooled(_) -> none
+    }
+    got catch _ {
+      return Unavailable("sqlserver: no answer in time", {"timeout": "yes"})
+    }
+  }
+
+  // Whether nothing came since the last answer. On a connection that rests,
+  // anything is bad news: its end, or the server saying why it ends it.
+  fn quiet(self) -> Bool {
+    match self {
+      Plain(c) -> {
+        let _ = c.read_bytes_within(0) catch _ { return true }
+      }
+      Secure(c) -> {
+        let _ = c.read_bytes_within(0) catch _ { return true }
+      }
+      Pooled(_) -> {}
+    }
+    false
+  }
+
+  // This process has the connection from now on. false if it's closed.
+  fn keep(self) -> Bool {
+    match self {
+      Plain(c) -> c.keep()
+      Secure(c) -> c.keep()
+      Pooled(_) -> false
+    }
+  }
+
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+      Pooled(_) -> {}
+    }
+  }
+}

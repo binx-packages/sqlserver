@@ -1,0 +1,121 @@
+/*
+  What is sent, byte by byte: numbers with the lowest byte first, text in
+  UTF-16, and lengths before it.
+*/
+
+// A message being written, in one piece of memory.
+type Writer {
+  data: List[Byte] = []
+
+  var fn byte(self, n: Int) {
+    self.data.push(n & 255)
+  }
+
+  var fn int16(self, n: Int) {
+    self.data.push(n & 255)
+    self.data.push((n >> 8) & 255)
+  }
+
+  // Two bytes with the highest first: PRELOGIN's places and lengths.
+  var fn int16_be(self, n: Int) {
+    self.data.push((n >> 8) & 255)
+    self.data.push(n & 255)
+  }
+
+  var fn int32(self, n: Int) {
+    self.int16(n & 65535)
+    self.int16((n >> 16) & 65535)
+  }
+
+  var fn int64(self, n: Int) {
+    self.int32(n & 4294967295)
+    self.int32((n >> 32) & 4294967295)
+  }
+
+  var fn bytes(self, b: Bytes) {
+    self.data.append(b)
+  }
+
+  // Text in UTF-16.
+  var fn text(self, s: String) {
+    let b = s.to_bytes()
+    let n = b.len()
+    var at = 0
+
+    while at < n {
+      let c = b.byte(at)
+      if c < 128 {
+        self.data.push(c)
+        self.data.push(0)
+        at += 1
+      } else if c < 224 {
+        self.int16(((c & 31) << 6) | (b.byte(at + 1) & 63))
+        at += 2
+      } else if c < 240 {
+        self.int16(((c & 15) << 12) | ((b.byte(at + 1) & 63) << 6) | (b.byte(at + 2) & 63))
+        at += 3
+      } else {
+        // Past 65535: two halves.
+        let code = ((c & 7) << 18) | ((b.byte(at + 1) & 63) << 12) | ((b.byte(at + 2) & 63) << 6) | (b.byte(at + 3) & 63)
+        self.int16(55296 + ((code - 65536) >> 10))
+        self.int16(56320 + ((code - 65536) & 1023))
+        at += 4
+      }
+    }
+  }
+
+  // Text with its length before it, in UTF-16 units: one byte of length
+  // (at most 255), or two.
+  var fn short_text(self, s: String) {
+    self.byte(units(s))
+    self.text(s)
+  }
+
+  var fn long_text(self, s: String) {
+    self.int16(units(s))
+    self.text(s)
+  }
+
+  // Puts `n` in the four bytes at `at`, which were left for it.
+  var fn fill32(self, at: Int, n: Int) {
+    for i in 0..4 {
+      self.data[at + i] = (n >> (8 * i)) & 255
+    }
+  }
+
+  fn len(self) -> Int {
+    self.data.len()
+  }
+
+  fn done(self) -> Bytes {
+    self.data.to_bytes()
+  }
+}
+
+// How many UTF-16 units a text takes: what SQL Server counts.
+fn units(s: String) -> Int {
+  let b = s.to_bytes()
+  var n = 0
+  for i in 0..b.len() {
+    // Not the later bytes of a character; and one of four bytes is two units.
+    let c = b.byte(i)
+    if c & 192 != 128 {
+      n += c >= 240 ? 2 : 1
+    }
+  }
+  n
+}
+
+fn utf16(s: String) -> Bytes {
+  var w = Writer()
+  w.text(s)
+  w.done()
+}
+
+fn octets(list: List[Int]) -> Bytes {
+  Bytes.from_list(list) ?? panic("sqlserver: a byte out of range")
+}
+
+fn empty() -> Bytes {
+  "".to_bytes()
+}

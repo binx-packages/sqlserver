@@ -1,0 +1,185 @@
+/*
+  NTLM version 2, for a Windows account with its password (Microsoft's MS-NLMP). It
+  never sends the password, but whoever reads its answers can try passwords against
+  them: it only goes inside TLS. Version 1 isn't here: it's broken.
+*/
+
+import crypto
+import math
+import time
+import connection.packets.{garbled}
+import connection.reading.{Look}
+import connection.writing.{Writer, utf16}
+
+/*
+  What the client can do, in its first message and in its answer: UTF-16, NTLM, a
+  session signed always and with the newer security, the target's name and details,
+  128 and 56 bits.
+*/
+let WANTED = 0x0000_0001 | 0x0000_0004 | 0x0000_0200 | 0x0000_8000 | 0x0008_0000 | 0x0080_0000 | 0x2000_0000 | 0x8000_0000
+
+fn negotiate() -> Bytes {
+  var w = Writer()
+  w.bytes("NTLMSSP\0".to_bytes())
+  w.int32(1)
+  w.int32(WANTED & 0xFFFF_FFFF)
+  // The domain and the computer: not said before the server asks.
+  for _ in 0..4 {
+    w.int32(0)
+  }
+  w.done()
+}
+
+// What the server asks with: 8 random bytes, and details about it.
+type Challenge {
+  nonce: Bytes
+  details: Bytes
+  flags: Int
+}
+
+fn read_challenge(b: Bytes) -> Challenge! {
+  var look = Look(b)
+  let name = look.bytes(8)
+  let kind = look.int32()
+  look.skip(8)
+  let flags = look.int32()
+  let nonce = look.bytes(8)
+  look.skip(8)
+  let size = look.int16()
+  look.skip(2)
+  let from = look.int32()
+  if look.short or name != "NTLMSSP\0".to_bytes() or kind != 2 or from + size > b.len() {
+    return garbled("its question for the Windows account")
+  }
+  if flags & 1 == 0 {
+    return garbled("it doesn't take names in Unicode for the Windows account")
+  }
+  Challenge(nonce, b.slice(from, from + size), flags)
+}
+
+// The answer to the server's challenge: `account` is DOMAIN\user.
+fn authenticate(challenge: Bytes, account: String, password: String, workstation: String) -> Bytes! {
+  let c = read_challenge(challenge)?
+  // 100 nanoseconds from the year 1601; the server's own clock, when it says it.
+  let now = moment_in(c.details) ?? (time.now().unix_ms() + 11_644_473_600_000) * 10_000
+  authenticate_at(c, account, password, workstation, now, crypto.random_bytes(8))
+}
+
+// The same with the moment and the client's 8 random bytes given: for the published
+// examples.
+fn authenticate_at(c: Challenge, account: String, password: String, workstation: String, now: Int, nonce: Bytes) -> Bytes {
+  let slash = account.find("\\") ?? 0
+  let domain = account.slice(0, slash)
+  let user = account.slice(slash + (slash < account.len() and account.byte(slash) == 92 ? 1 : 0), account.len())
+  let key = key_of(user, domain, password)
+
+  var blob = Writer()
+  blob.int32(0x0101)
+  blob.int32(0)
+  blob.int64(now)
+  blob.bytes(nonce)
+  blob.int32(0)
+  blob.bytes(c.details)
+  blob.int32(0)
+  let proof = crypto.hmac_md5(key, c.nonce + blob.done())
+
+  // The older answer: none when the server said its clock.
+  let older = match moment_in(c.details) {
+    some(_) -> "\0".repeat(24).to_bytes()
+    none -> crypto.hmac_md5(key, c.nonce + nonce) + nonce
+  }
+
+  let parts = [older, proof + blob.done(), utf16(domain), utf16(user), utf16(workstation), "".to_bytes()]
+  var w = Writer()
+  w.bytes("NTLMSSP\0".to_bytes())
+  w.int32(3)
+  var at = 64
+  for p in parts {
+    w.int16(p.len())
+    w.int16(p.len())
+    w.int32(at)
+    at += p.len()
+  }
+  w.int32(c.flags & WANTED & 0xFFFF_FFFF)
+  for p in parts {
+    w.bytes(p)
+  }
+  w.done()
+}
+
+// The key made from the password.
+fn key_of(user: String, domain: String, password: String) -> Bytes {
+  crypto.hmac_md5(md4(utf16(password)), utf16(user.upper() + domain))
+}
+
+// The server's clock, in its details: pairs of a number, a length and a value.
+private fn moment_in(details: Bytes) -> Int? {
+  var look = Look(details)
+  while not look.short {
+    let id = look.int16()
+    let size = look.int16()
+    if id == 0 {
+      return none
+    }
+    if id == 7 and size == 8 {
+      let now = look.int64()
+      return look.short ? none : now
+    }
+    look.skip(size)
+  }
+  none
+}
+
+// ================================================================ MD4
+
+// RFC 1320: NTLM makes its key from the password with it. Good for nothing else.
+fn md4(data: Bytes) -> Bytes {
+  var all = data.to_list()
+  all.push(128)
+  while all.len() % 64 != 56 {
+    all.push(0)
+  }
+  var w = Writer(all)
+  w.int64(8 * data.len())
+  let b = w.done()
+
+  var state = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476]
+  let orders = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15],
+    [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15],
+  ]
+  let turns = [[3, 7, 11, 19], [3, 5, 9, 13], [3, 9, 11, 15]]
+  let added = [0, 0x5A82_7999, 0x6ED9_EBA1]
+
+  var at = 0
+  while at < b.len() {
+    let old = state
+    for round in 0..3 {
+      for i in 0..16 {
+        // The four turn places: a, d, c, b.
+        let p = (16 - i) % 4
+        let x = state[(p + 1) % 4]
+        let y = state[(p + 2) % 4]
+        let z = state[(p + 3) % 4]
+        let f = match round {
+          0 -> (x & y) | (~x & 0xFFFF_FFFF & z)
+          1 -> (x & y) | (x & z) | (y & z)
+          _ -> x ^ y ^ z
+        }
+        let sum = (state[p] + f + b.uint32_le(at + 4 * orders[round][i]) + added[round]) & 0xFFFF_FFFF
+        state[p] = math.rotate_left32(sum, turns[round][i % 4]) & 0xFFFF_FFFF
+      }
+    }
+    for i in 0..4 {
+      state[i] = (state[i] + old[i]) & 0xFFFF_FFFF
+    }
+    at += 64
+  }
+
+  var out = Writer()
+  for s in state {
+    out.int32(s)
+  }
+  out.done()
+}

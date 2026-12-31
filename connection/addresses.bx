@@ -1,0 +1,321 @@
+/*
+  Addresses, in the four ways people write them:
+
+    sqlserver://user:password@host:1433/instance?database=shop
+    Server=tcp:host\instance,1433;Database=shop;User ID=app;Password=...
+    odbc:Driver=...;Server=host,1433;Uid=app;Pwd=...
+    jdbc:sqlserver://host\instance:1433;databaseName=shop;user=app;password=...
+*/
+
+import url
+import connection.settings.{Config, setting_name}
+
+fn parse_url(address: String) -> Config! {
+  let start = address.trim()
+  let low = start.slice(0, start.len() < 20 ? start.len() : 20).lower()
+
+  var c = Config()
+  if low.starts_with("sqlserver://") {
+    c = from_url(start.slice(12, start.len()))?
+  } else if low.starts_with("mssql://") {
+    c = from_url(start.slice(8, start.len()))?
+  } else if low.starts_with("jdbc:sqlserver://") {
+    c = from_jdbc(start.slice(17, start.len()))?
+  } else if low.starts_with("odbc:") {
+    c = from_pairs(Config(), pairs(start.slice(5, start.len()), true)?)?
+  } else if start.contains("=") and not low.contains("://") {
+    c = from_pairs(Config(), pairs(start, false)?)?
+  } else {
+    return Invalid("sqlserver: the address must look like sqlserver://user:password@host/?database=shop, or like Server=host;Database=shop;User ID=app;Password=...")
+  }
+  checked(c)
+}
+
+// ================================================================ what doesn't go together
+
+fn checked(cfg: Config) -> Config! {
+  var c = cfg
+
+  // A login of SQL Server can't have \ in its name: this is a Windows account.
+  if c.user.contains("\\") {
+    c.ntlm = true
+  }
+  if c.ntlm and not c.user.contains("\\") {
+    return Invalid("sqlserver: a Windows account is written with its domain: DOMAIN\\user")
+  }
+  if c.intent.text() == "read-only" and c.database == "" {
+    return Invalid("sqlserver: application_intent=read-only needs a database: the server chooses the copy by it")
+  }
+  for text in [c.user, c.password, c.new_password, c.database, c.application, c.workstation] {
+    // The login's message has room for 128 letters in each.
+    if text.len() > 128 {
+      return Invalid("sqlserver: the user, the passwords, the database and the names in the address can have 128 letters at most")
+    }
+  }
+  c
+}
+
+// ================================================================ as a URL
+
+private fn from_url(address: String) -> Config! {
+  var rest = address
+  var list: List[Pair] = []
+
+  // The settings, after `?`.
+  match rest.find("?") {
+    none -> {}
+    some(q) -> {
+      for part in rest.slice(q + 1, rest.len()).split("&") {
+        if part != "" {
+          let eq = part.find("=") ?? part.len()
+          list.push(Pair(url.decode(part.slice(0, eq)), eq < part.len() ? url.decode(part.slice(eq + 1, part.len())) : ""))
+        }
+      }
+      rest = rest.slice(0, q)
+    }
+  }
+
+  var c = Config()
+
+  // user:password@ (the last @).
+  let at = last_of(rest, 64)
+  if at >= 0 {
+    let who = rest.slice(0, at)
+    rest = rest.slice(at + 1, rest.len())
+    let colon = who.find(":") ?? who.len()
+    c.user = url.decode(who.slice(0, colon))
+    c.password = colon < who.len() ? url.decode(who.slice(colon + 1, who.len())) : ""
+  }
+
+  // The instance, after `/`.
+  match rest.find("/") {
+    none -> {}
+    some(slash) -> {
+      c.instance = url.decode(rest.slice(slash + 1, rest.len()))
+      rest = rest.slice(0, slash)
+    }
+  }
+
+  c = with_place(c, rest, ":")?
+  for p in list {
+    let name = setting_name(p.name)
+    if at >= 0 and (name == "user" or name == "password") {
+      return Invalid("sqlserver: the user or the password is in the address twice")
+    }
+  }
+  from_pairs(c, list)
+}
+
+// ================================================================ jdbc
+
+private fn from_jdbc(address: String) -> Config! {
+  let end = address.find(";") ?? address.len()
+  let c = with_place(Config(), address.slice(0, end), ":")?
+  from_pairs(c, pairs(address.slice(end, address.len()), true)?)
+}
+
+// ================================================================ name=value;name=value
+
+type Pair {
+  name: String
+
+  // Never written out: it may be the password.
+  #[Sensitive]
+  value: String
+}
+
+/*
+  The settings of `name=value;...`. A value with `;` in it goes in quotes, single or
+  double, with one of the same inside written twice; `braces`: in \{ \}, as ODBC and
+  JDBC have it, with \} written twice.
+*/
+private fn pairs(text: String, braces: Bool) -> List[Pair]! {
+  var out: List[Pair] = []
+  var at = 0
+
+  while at < text.len() {
+    let c = text.byte(at)
+    if c == 59 or c == 32 or c == 10 or c == 13 or c == 9 {
+      at += 1
+      continue
+    }
+
+    // The name; `==` in it is one `=`.
+    let from = at
+    while at < text.len() and (text.byte(at) != 61 or at + 1 < text.len() and text.byte(at + 1) == 61) {
+      at += text.byte(at) == 61 ? 2 : 1
+    }
+    if at >= text.len() {
+      return Invalid("sqlserver: a setting of the address has no = (settings are name=value, separated by ;)")
+    }
+    let name = text.slice(from, at).replace("==", "=").trim()
+    at += 1
+    while at < text.len() and text.byte(at) == 32 {
+      at += 1
+    }
+
+    let open = at < text.len() ? text.byte(at) : 0
+    let close = braces ? (open == 123 ? 125 : 0) : (open == 34 or open == 39 ? open : 0)
+    if close == 0 {
+      let end = text.find(";", at) ?? text.len()
+      out.push(Pair(name, text.slice(at, end).trim()))
+      at = end
+      continue
+    }
+
+    var value: List[Byte] = []
+    at += 1
+    while true {
+      if at >= text.len() {
+        return Invalid("sqlserver: the value of a setting in the address begins with {braces ? "\{" : "a quote"} and never ends")
+      }
+      if text.byte(at) == close {
+        if at + 1 < text.len() and text.byte(at + 1) == close {
+          at += 1
+        } else {
+          break
+        }
+      }
+      value.push(text.byte(at))
+      at += 1
+    }
+    at += 1
+    while at < text.len() and text.byte(at) == 32 {
+      at += 1
+    }
+    if at < text.len() and text.byte(at) != 59 {
+      return Invalid("sqlserver: something follows a setting's quoted value in the address: a quote inside it is written twice")
+    }
+    out.push(Pair(name, value.to_bytes().to_string() ?? ""))
+  }
+
+  out
+}
+
+private fn from_pairs(cfg: Config, list: List[Pair]) -> Config! {
+  var c = cfg
+  var seen: List[String] = []
+
+  for p in list {
+    let name = setting_name(p.name)
+    // Twice: which one is meant? A user's text put into an address could add one.
+    if seen.contains(name) {
+      return Invalid("sqlserver: the setting {name} is in the address twice")
+    }
+    seen.push(name)
+
+    match name {
+      "server" -> {
+        if cfg.host != Config().host {
+          return Invalid("sqlserver: the server is in the address twice")
+        }
+        let port = c.port
+        c = with_place(c, p.value, ",")?
+        c.port = c.port == 0 ? port : c.port
+      }
+      "instance" -> c.instance = p.value
+      _ -> c = c.setting(name, p.name, p.value)?
+    }
+  }
+  c
+}
+
+private fn last_of(s: String, b: Int) -> Int {
+  var i = s.len() - 1
+  while i >= 0 and s.byte(i) != b {
+    i -= 1
+  }
+  i
+}
+
+// ================================================================ the server
+
+/*
+  tcp:host\instance,1433: any of it may be missing. `mark` is what comes before the
+  port.
+*/
+fn with_place(cfg: Config, text: String, mark: String) -> Config! {
+  var c = cfg
+  var rest = text.trim()
+
+  let low = rest.lower()
+  if low.starts_with("np:") or low.starts_with("lpc:") or rest.starts_with("\\\\") {
+    return Invalid("sqlserver: only TCP reaches a server from here, not named pipes or shared memory")
+  }
+  if low.starts_with("tcp:") {
+    rest = rest.slice(4, rest.len())
+  }
+  if low.starts_with("admin:") {
+    c.admin = true
+    rest = rest.slice(6, rest.len())
+  }
+
+  // The port: after the last mark, and after the ] of an IPv6 address.
+  let bracket = last_of(rest, 93)
+  let at = last_of(rest, mark.byte(0))
+  if at > bracket and (mark == "," or bracket >= 0 or (rest.find(":") ?? -1) == at) {
+    let port = rest.slice(at + 1, rest.len()).trim().to_int() ?? 0
+    if port < 1 or port > 65535 {
+      return Invalid("sqlserver: the port in the address must be a number from 1 to 65535")
+    }
+    c.port = port
+    rest = rest.slice(0, at)
+  }
+
+  match rest.find("\\") {
+    none -> {}
+    some(slash) -> {
+      if c.instance != "" {
+        return Invalid("sqlserver: the instance is in the address twice")
+      }
+      c.instance = rest.slice(slash + 1, rest.len()).trim()
+      rest = rest.slice(0, slash)
+    }
+  }
+
+  // The names that Microsoft's tools have for this computer.
+  rest = rest.trim()
+  if rest == "" or rest == "." or rest.lower() == "(local)" {
+    rest = "localhost"
+  }
+  if rest.lower().starts_with("(localdb)") {
+    return Invalid("sqlserver: LocalDB answers only on named pipes, which this package doesn't use")
+  }
+  if rest.starts_with("[") and rest.ends_with("]") {
+    rest = rest.slice(1, rest.len() - 1)
+  }
+  c.host = host_name(rest)?
+  c.instance = instance_name(c.instance)?
+  c
+}
+
+// A host's name or address: letters, digits and a few signs.
+fn host_name(s: String) -> String! {
+  for i in 0..s.len() {
+    let c = s.byte(i)
+    let letter = (c | 32) >= 97 and (c | 32) <= 122 or c >= 48 and c <= 57
+    if not letter and c != 45 and c != 46 and c != 95 and c != 58 and c != 37 {
+      return Invalid("sqlserver: a host's name has only letters, digits, - . and _")
+    }
+  }
+  if s == "" or s.len() > 253 or s.starts_with("-") {
+    return Invalid("sqlserver: that can't be a host's name")
+  }
+  s
+}
+
+// An instance's name: 16 letters at most, digits, _ $ # and letters of any language.
+fn instance_name(s: String) -> String! {
+  if s.lower() == "mssqlserver" {
+    // The one without a name.
+    return ""
+  }
+  for i in 0..s.len() {
+    let c = s.byte(i)
+    let letter = (c | 32) >= 97 and (c | 32) <= 122 or c >= 48 and c <= 57 or c >= 128
+    if s.len() > 48 or not letter and c != 95 and c != 36 and c != 35 {
+      return Invalid("sqlserver: that can't be an instance's name (letters, digits, _ $ and #, 16 at most)")
+    }
+  }
+  s
+}

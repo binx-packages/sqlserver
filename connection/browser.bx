@@ -1,0 +1,145 @@
+/*
+  The SQL Browser: says on which port an instance answers (Microsoft's MC-SQLR). It
+  talks over UDP, and anyone on the way can answer in its place: only the port is
+  believed, and the server that answers there still has to show its certificate.
+*/
+
+import net
+import connection.deadlines.{left_until}
+import connection.writing.{Writer}
+
+let BROWSER_PORT = 1434
+
+// The most an answer about one instance can be.
+let MOST_ANSWER = 1024
+
+/*
+  The port of `instance` on `host`; `admin`: of its connection for administrators. Asked
+  three times in `ms` milliseconds, since UDP loses packets.
+*/
+fn instance_port(host: String, instance: String, admin: Bool, ms: Int, deadline: Int) -> Int! {
+  port_from(host, BROWSER_PORT, instance, admin, ms, deadline)
+}
+
+fn port_from(host: String, browser: Int, instance: String, admin: Bool, ms: Int, deadline: Int) -> Int! {
+  let name = instance == "" ? "MSSQLSERVER" : instance
+  let said = "the SQL Browser on {host} (UDP port {browser})"
+
+  var ask = Writer()
+  if admin {
+    ask.byte(0x0F)
+    ask.byte(1)
+  } else {
+    ask.byte(4)
+  }
+  ask.bytes(name.to_bytes())
+  ask.byte(0)
+
+  // Only what comes from that address and port is read.
+  let c = net.udp_connect(host, browser) catch e {
+    return Unavailable("sqlserver: {said} can't be reached: {e.message}")
+  }
+  for _ in 0..3 {
+    let left = left_until(deadline)
+    let wait = ms / 3 < 1 ? 1 : ms / 3
+    c.send(ask.done()) catch _ {}
+    let answer = c.receive_within(wait < left ? wait : left) catch _ {
+      continue
+    }
+    match admin ? admin_port(answer) : port_in(answer, name) {
+      some(port) -> {
+        c.close()
+        return port
+      }
+      none -> {}
+    }
+  }
+  c.close()
+  Unavailable("sqlserver: {said} gave no port for the instance {name}: check its name, that SQL Server Browser runs there and that the instance takes TCP; or write the port in the address")
+}
+
+/*
+  The TCP port in an answer: `ServerName;ONE;InstanceName;SHOP;...;tcp;49172;;`. none
+  when it isn't about `instance`, or makes no sense.
+*/
+fn port_in(b: Bytes, instance: String) -> Int? {
+  if b.len() < 3 or b.byte(0) != 5 or b.uint16_le(1) != b.len() - 3 or b.len() > MOST_ANSWER + 3 {
+    return none
+  }
+  let parts = b.slice(3, b.len()).to_string_lossy().split(";")
+  var same = false
+  var port = 0
+  var i = 0
+  while i + 1 < parts.len() and parts[i] != "" {
+    match parts[i].lower() {
+      "instancename" -> same = parts[i + 1].lower() == instance.lower()
+      "tcp" -> port = parts[i + 1].to_int() ?? 0
+      _ -> {}
+    }
+    i += 2
+  }
+  same and port > 0 and port < 65536 ? port : none
+}
+
+fn admin_port(b: Bytes) -> Int? {
+  if b.len() != 6 or b.byte(0) != 5 or b.uint16_le(1) != 6 or b.byte(3) != 1 or b.uint16_le(4) == 0 {
+    return none
+  }
+  b.uint16_le(4)
+}
+
+// ================================================================ all of a server's
+
+// An instance that the SQL Browser named.
+type Instance {
+  server: String
+  name: String
+  version: String
+
+  // 0: it doesn't take TCP.
+  port: Int
+}
+
+/*
+  The instances of a computer, as its SQL Browser tells them. What it says is anyone's
+  word: for a list to choose from.
+*/
+fn instances(host: String) -> List[Instance]! {
+  instances_from(host, BROWSER_PORT, 2000)
+}
+
+fn instances_from(host: String, browser: Int, ms: Int) -> List[Instance]! {
+  let c = net.udp_connect(host, browser) catch e {
+    return Unavailable("sqlserver: the SQL Browser on {host} can't be reached: {e.message}")
+  }
+  c.send("\u{3}".to_bytes()) catch _ {}
+  let b = c.receive_within(ms) catch _ {
+    c.close()
+    return Unavailable("sqlserver: the SQL Browser on {host} (UDP port {browser}) didn't answer")
+  }
+  c.close()
+  if b.len() < 3 or b.byte(0) != 5 or b.uint16_le(1) != b.len() - 3 {
+    return Unavailable("sqlserver: the SQL Browser on {host} answered something that isn't right")
+  }
+
+  var out: List[Instance] = []
+  for text in b.slice(3, b.len()).to_string_lossy().split(";;") {
+    let parts = text.split(";")
+    var one = Instance("", "", "", 0)
+    var i = 0
+    while i + 1 < parts.len() {
+      match parts[i].lower() {
+        "servername" -> one.server = parts[i + 1]
+        "instancename" -> one.name = parts[i + 1]
+        "version" -> one.version = parts[i + 1]
+        "tcp" -> one.port = parts[i + 1].to_int() ?? 0
+        _ -> {}
+      }
+      i += 2
+    }
+    if one.name != "" {
+      out.push(one)
+    }
+  }
+  out
+}

@@ -1,0 +1,15 @@
+{
+  "comment": "Written by binx: the exact version of every package. Commit it.",
+  "packages": {
+    "github.com/binx-packages/dns": {
+      "version": "v0.2.0",
+      "commit": "fe5ef69b5d0c742473d01d477830fa55a8396574",
+      "sha256": "362d070b31a022d29ce8fca795fcef1a48e3365c14cd5daf48177bcdb80de284"
+    },
+    "github.com/binx-packages/ip": {
+      "version": "v0.1.0",
+      "commit": "fa6483163891aeeb8bf3a49c15b942b345d950ff",
+      "sha256": "a930d6a365dbf3d06527fb9957b0e0507fbeff37564f4f8d6c7db0808d29a097"
+    }
+  }
+}

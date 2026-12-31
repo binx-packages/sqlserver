@@ -1,0 +1,141 @@
+/*
+  The first words of both: which version, and whether to encrypt.
+*/
+
+import connection.packets.{garbled}
+import connection.writing.{Writer}
+import connection.settings.{Encrypt}
+
+// What each side can say about encrypting.
+let ENCRYPT_LOGIN = 0
+let ENCRYPT_ALL = 1
+let ENCRYPT_NONE = 2
+let ENCRYPT_MUST = 3
+
+// This package's version, as the server's traces show it.
+let VERSION = 0x0001_0000
+
+// The options of a message, each after its number.
+type Option {
+  id: Int
+  data: Bytes
+}
+
+/*
+  A PRELOGIN: a table with each option's number, place and length, then their data.
+  `asks_token`: this login will bring a token.
+*/
+fn prelogin(encrypt: Encrypt, instance: String, asks_token: Bool) -> Bytes {
+  var version = Writer()
+  version.byte(VERSION >> 24)
+  version.byte(VERSION >> 16)
+  version.byte(VERSION >> 8)
+  version.byte(VERSION)
+  version.int16(0)
+
+  var name = Writer()
+  name.bytes(instance.to_bytes())
+  name.byte(0)
+
+  let how = match encrypt {
+    Strict, Yes -> ENCRYPT_ALL
+    LoginOnly -> ENCRYPT_LOGIN
+    No -> ENCRYPT_NONE
+  }
+
+  var options = [
+    Option(0, version.done()),
+    Option(1, one(how)),
+    Option(2, name.done()),
+    Option(3, "\0\0\0\0".to_bytes()),
+    // Several questions at once on a connection (MARS): no.
+    Option(4, one(0)),
+  ]
+  if asks_token {
+    options.push(Option(6, one(1)))
+  }
+  options_message(options)
+}
+
+private fn one(n: Int) -> Bytes {
+  var w = Writer()
+  w.byte(n)
+  w.done()
+}
+
+fn options_message(options: List[Option]) -> Bytes {
+  var head = Writer()
+  var data = Writer()
+  let start = 5 * options.len() + 1
+  for o in options {
+    head.byte(o.id)
+    head.int16_be(start + data.len())
+    head.int16_be(o.data.len())
+    data.bytes(o.data)
+  }
+  head.byte(255)
+  head.bytes(data.done())
+  head.done()
+}
+
+// The options of a PRELOGIN that arrived.
+fn read_options(b: Bytes) -> List[Option]! {
+  var out: List[Option] = []
+  var at = 0
+  while true {
+    if at >= b.len() {
+      return garbled("its first message has no end")
+    }
+    if b.byte(at) == 255 {
+      return out
+    }
+    if at + 5 > b.len() {
+      return garbled("its first message is cut")
+    }
+    let from = b.uint16_be(at + 1)
+    let size = b.uint16_be(at + 3)
+    if from + size > b.len() {
+      return garbled("a length in its first message")
+    }
+    out.push(Option(b.byte(at), b.slice(from, from + size)))
+    at += 5
+  }
+}
+
+/*
+  Whether everything is encrypted from here on, or only the login, or nothing: what
+  this side asked for, and what the server answered. Never less than was asked.
+*/
+fn agreed(asked: Encrypt, options: List[Option]) -> Encrypt! {
+  var said = -1
+  for o in options {
+    if o.id == 1 and o.data.len() == 1 {
+      said = o.data.byte(0)
+    }
+  }
+
+  match asked {
+    Strict -> settings.Strict
+    Yes -> {
+      if said != ENCRYPT_ALL and said != ENCRYPT_MUST {
+        return Unavailable("sqlserver: the server says it can't encrypt the connection, or somebody on the way says it for the server. It isn't used: turn encryption on in the server, or write encrypt=login-only or encrypt=no if others may read what travels")
+      }
+      settings.Yes
+    }
+    LoginOnly -> {
+      if said == ENCRYPT_ALL or said == ENCRYPT_MUST {
+        return settings.Yes
+      }
+      if said != ENCRYPT_LOGIN {
+        return Unavailable("sqlserver: the server says it can't encrypt the login, or somebody on the way says it for the server: it isn't used")
+      }
+      settings.LoginOnly
+    }
+    No -> {
+      if said != ENCRYPT_NONE {
+        return Unavailable("sqlserver: the server only takes encrypted connections: leave encrypt=no out of the address")
+      }
+      settings.No
+    }
+  }
+}

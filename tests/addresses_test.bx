@@ -1,0 +1,157 @@
+/*
+  Addresses, in every way that people write them, and what is refused.
+*/
+
+import connection.addresses.{parse_url}
+
+private fn why(address: String) -> String {
+  match parse_url(address) {
+    ok(_) -> "accepted"
+    err(e) -> e.message
+  }
+}
+
+fn test_as_a_url() -> ! {
+  let c = parse_url("sqlserver://app:p%40ss%3Aw%2Frd@db.example.com:14330/SHOP?database=orders&app name=billing&encrypt=strict")?
+  assert_eq(c.host, "db.example.com")
+  assert_eq(c.port, 14330)
+  assert_eq(c.instance, "SHOP")
+  assert_eq(c.user, "app")
+  assert_eq(c.password, "p@ss:w/rd")
+  assert_eq(c.database, "orders")
+  assert_eq(c.application, "billing")
+  assert_eq(c.encrypt.text(), "strict")
+
+  let six = parse_url("mssql://app@[::1]:1500")?
+  assert_eq(six.host, "::1")
+  assert_eq(six.port, 1500)
+  assert_eq(parse_url("sqlserver://[fe80::1]")?.host, "fe80::1")
+  assert_eq(parse_url("sqlserver://?user id=app")?.host, "localhost")
+  assert_eq(parse_url("sqlserver://db?user=app&pwd=a%26b&&")?.password, "a&b")
+}
+
+fn test_as_ado_net_writes_it() -> ! {
+  let azure = "Server=tcp:shop.database.windows.net,1433;Initial Catalog=shop;Persist Security Info=False;User ID=app;Password=secret;MultipleActiveResultSets=False;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;"
+  let c = parse_url(azure)?
+  assert_eq(c.host, "shop.database.windows.net")
+  assert_eq(c.port, 1433)
+  assert_eq(c.database, "shop")
+  assert_eq(c.password, "secret")
+  assert_eq(c.connect_timeout, 30_000)
+  assert_eq(c.encrypt.text(), "yes")
+
+  let quoted = parse_url("server = db\\SHOP ; uid = \"a \"\"b\"\"\" ; pwd = 'it''s; mine' ;database=x")?
+  assert_eq(quoted.host, "db")
+  assert_eq(quoted.instance, "SHOP")
+  assert_eq(quoted.user, "a \"b\"")
+  assert_eq(quoted.password, "it's; mine")
+
+  assert_eq(parse_url("Data Source=(local);UID=app")?.host, "localhost")
+  assert_eq(parse_url("Data Source=.\\MSSQLSERVER;UID=app")?.instance, "")
+  let admin = parse_url("Server=admin:db;UID=app")?
+  assert(admin.admin)
+  assert_eq(parse_url("Server=db;Port=1500;UID=app")?.port, 1500)
+  assert_eq(parse_url("Server=db;Instance=SHOP;UID=app")?.instance, "SHOP")
+}
+
+fn test_as_odbc_and_jdbc_write_it() -> ! {
+  let o = parse_url("odbc:Driver=\{ODBC Driver 18 for SQL Server\};Server=db,1450;Uid=app;Pwd=\{a;b\}\}c\};Encrypt=yes")?
+  assert_eq(o.port, 1450)
+  assert_eq(o.password, "a;b\}c")
+
+  let j = parse_url("jdbc:sqlserver://db\\SHOP:1444;databaseName=shop;user=app;password=\{x;y\};encrypt=true;trustServerCertificate=false;hostNameInCertificate=*.example.com;loginTimeout=7")?
+  assert_eq(j.host, "db")
+  assert_eq(j.instance, "SHOP")
+  assert_eq(j.port, 1444)
+  assert_eq(j.password, "x;y")
+  assert_eq(j.certificate_name, "*.example.com")
+  assert_eq(j.connect_timeout, 7000)
+  assert_eq(parse_url("jdbc:sqlserver://db")?.host, "db")
+}
+
+fn test_every_setting() -> ! {
+  let c = parse_url("server=db;user=DOM\\ana;pwd=x;database=shop;certificate=ca.pem;certificate_fingerprint=ab;new_password=y;query_timeout=5;browser_timeout=1;pool_timeout=2;max_age=60;max_row=1000;max_answer=2000;max_messages=3;packet_size=8192;workstation id=till;language=français;application_intent=ReadOnly;failover_partner=db2;multi_subnet_failover=yes;follow_routing=no;clear_password=no;authentication=ntlm")?
+  assert(c.ntlm)
+  assert_eq(c.ca, "ca.pem")
+  assert_eq(c.fingerprint, "ab")
+  assert_eq(c.new_password, "y")
+  assert_eq(c.query_timeout, 5000)
+  assert_eq(c.browser_timeout, 1000)
+  assert_eq(c.pool_timeout, 2000)
+  assert_eq(c.max_age, 60_000)
+  assert_eq(c.max_row, 1000)
+  assert_eq(c.max_answer, 2000)
+  assert_eq(c.max_messages, 3)
+  assert_eq(c.packet_size, 8192)
+  assert_eq(c.workstation, "till")
+  assert_eq(c.language, "français")
+  assert_eq(c.intent.text(), "read-only")
+  assert_eq(c.partner, "db2")
+  assert(c.multi_subnet)
+  assert(not c.follow_routing)
+  assert_eq(parse_url("server=db;server_certificate=a.pem;authentication=Sql Password;application intent=read-write;encrypt=login-only")?.exact, "a.pem")
+  assert_eq(parse_url("server=db;encrypt=no")?.encrypt.text(), "no")
+}
+
+fn test_what_is_refused_says_why() {
+  assert(why("mysql://db").contains("must look like"))
+  assert(why("db").contains("must look like"))
+  assert(why("server=db;encrypt=false").contains("write login-only"))
+  assert(why("server=db;encrypt=maybe").contains("must be strict"))
+  assert(why("server=db;TrustServerCertificate=true").contains("always checks"))
+  assert(why("server=db;Integrated Security=SSPI").contains("with_login"))
+  assert(why("server=db;MultipleActiveResultSets=true").contains("use a pool"))
+  assert(why("server=db;Column Encryption Setting=yes").contains("Always Encrypted"))
+  assert(why("server=db;timeout=5").contains("query_timeout"))
+  assert(why("server=db;colour=red").contains("unknown setting \"colour\""))
+  assert(why("server=db;packet_size=100").contains("from 512 to 32767"))
+  assert(why("server=db;max_row=many").contains("must be a whole number"))
+  assert(why("server=db;application_intent=sometimes;database=x").contains("read-only or read-write"))
+  assert(why("server=db;application_intent=readonly").contains("needs a database"))
+  assert(why("server=db;authentication=ActiveDirectoryDefault").contains("with_token"))
+  assert(why("server=db;authentication=ntlm;user=ana").contains("DOMAIN\\user"))
+  assert(why("server=db;persist security info=maybe") == "accepted")
+  assert(why("server=db;pwd=a;password=b").contains("twice"))
+  assert(why("server=db;server=db").contains("twice"))
+  assert(why("jdbc:sqlserver://db;servername=other").contains("twice"))
+  assert(why("sqlserver://a:b@db?user=c").contains("twice"))
+  assert(why("server=db\\a;instance=b;x=1").contains("unknown"))
+  assert(why("jdbc:sqlserver://db\\a;servername=b\\c").contains("twice"))
+  assert(why("server=db;password").contains("has no ="))
+  assert(why("server=db;pwd='abc").contains("never ends"))
+  assert(why("odbc:server=db;pwd=\{abc").contains("never ends"))
+  assert(why("server=db;pwd='abc'def").contains("follows"))
+  assert(why("server=np:\\\\db\\pipe").contains("only TCP"))
+  assert(why("server=(localdb)\\x").contains("LocalDB"))
+  assert(why("server=db,99999").contains("1 to 65535"))
+  assert(why("server=db;multi_subnet_failover=perhaps").contains("yes or no"))
+  assert(why("server=db;user={"x".repeat(200)}").contains("128 letters"))
+}
+
+// What a stranger puts into an address must not become something else.
+fn test_names_with_odd_signs_are_refused() {
+  assert(why("server=db/../x").contains("a host's name"))
+  assert(why("server=db\r\nx").contains("a host's name"))
+  assert(why("server=-db").contains("can't be a host's name"))
+  assert(why("server=db\\a;b").contains("has no ="))
+  assert(why("server=db\\{"x".repeat(60)}").contains("an instance's name"))
+  assert(why("server=db;instance=a").contains("accepted"))
+  assert(why("jdbc:sqlserver://db\\a b").contains("an instance's name"))
+}
+
+// An address written wrong can have the password anywhere.
+fn test_no_message_shows_the_password() {
+  for address in [
+    "server=db;user=app;pwd=hunter2 secret;hunter2 secret=1",
+    "server=db;pwd='hunter2",
+    "server=db;encrypt=hunter2",
+    "server=db;hunter2-hunter2-hunter2-hunter2-hunter2=1",
+    "hunter2",
+    "server=db;packet_size=hunter2",
+    "server=db;TrustServerCertificate=hunter2",
+    "server=hunter2@db",
+  ] {
+    assert(not why(address).contains("hunter2"))
+  }
+}
+

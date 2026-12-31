@@ -1,0 +1,30 @@
+/*
+  Stopping a statement that runs, from another process.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.packets.{ATTENTION, packet}
+import connection.writing.{empty}
+import queries.asking.{STOPPING, STOP_MS, WAITING}
+
+extend Conn {
+  /*
+    Tells the server to stop the statement that this connection is running: the call that
+    waits for it fails with Unavailable (`e.fields["cancelled"]`), and the connection can be
+    used again. Call it from another process, on the same connection; a pool's: one taken
+    with `db.acquire()`. Gives false when nothing was running.
+  */
+  @ignorable
+  fn cancel(self) -> Bool! {
+    match self.link {
+      Pooled(_) -> return Invalid("sqlserver: a pool runs statements on many connections: cancel one taken with db.acquire()")
+      _ -> {}
+    }
+    if not self.live.busy.swap(WAITING, STOPPING) {
+      return false
+    }
+    self.link.send(packet(ATTENTION, 1, 1, empty()), after(STOP_MS))?
+    true
+  }
+}

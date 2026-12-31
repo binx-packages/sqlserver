@@ -1,0 +1,51 @@
+/*
+  Procedures of the database, called by name.
+*/
+
+import connection.connections.{Conn}
+import connection.packets.{CALL}
+import connection.tracing.{trace_done, trace_failed, trace_start}
+import connection.writing.{Writer}
+import queries.answers.{Outcome}
+import queries.names.{identifiers, parts_of}
+import queries.requests.{headers}
+import rows.values.{Value}
+
+extend Conn {
+  /*
+    Calls a procedure: `name` as people write it (dbo.close_order), and its values in
+    order, or by name (`.named("order")`). One marked `.out()` brings an answer:
+
+      let called = db.call("dbo.close_order", [
+        sqlserver.integer(42).named("order"),
+        sqlserver.null_of(sqlserver.Money).named("total").out(),
+      ])?
+      called.status                       // the number after RETURN
+      called.output().decimal("total")
+      called.results                      // of the SELECTs inside
+
+    An error of the procedure (THROW, RAISERROR) is a failure. A return code that isn't 0
+    is only a number: what it means is the procedure's own matter.
+  */
+  fn call(self, name: String, values: List[Value]) -> Outcome! {
+    let quoted = identifiers(parts_of(name)?)?
+    self.with_one(fn(c) => c.call_here(quoted, values))
+  }
+
+  private fn call_here(self, name: String, values: List[Value]) -> Outcome! {
+    var w = headers(Writer(), self)
+    w.long_text(name)
+    w.int16(0)
+    for v in values {
+      w.parameter(v, v.name, self)?
+    }
+
+    let token = trace_start(self, "exec {name}")
+    let out: Outcome! = self.hiding(values).asked(CALL, w.done(), none)
+    match out {
+      ok(o) -> trace_done(self, token, o.count())
+      err(e) -> trace_failed(self, token, e)
+    }
+    out
+  }
+}

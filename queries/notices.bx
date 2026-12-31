@@ -1,0 +1,29 @@
+/*
+  Being told when what a query read changes (query notifications).
+*/
+
+import connection.connections.{Conn}
+
+// What the server is asked: a text of yours that comes back with the news, where to put
+// it (a Service Broker service), and for how long.
+type Notice {
+  id: String
+  options: String
+  seconds: Int
+}
+
+extend Conn {
+  /*
+    A copy of the connection whose queries also ask to be told when their rows change. The
+    news arrives as a message in the queue of the service in `options`:
+
+      let watched = db.notified("orders", "service=OrdersChanged;local database=shop", 3600)
+      watched.query("select id, city from dbo.orders")?
+      db.query("waitfor (receive message_body from dbo.OrdersQueue), timeout 60000")?
+  */
+  fn notified(self, id: String, options: String, seconds: Int) -> Conn {
+    var c = self
+    c.notice = Notice(id, options, seconds)
+    c
+  }
+}

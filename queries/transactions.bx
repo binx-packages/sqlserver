@@ -1,0 +1,149 @@
+/*
+  Transactions: begin, commit, rollback, savepoints, and `transaction(...)`, which can't
+  be left open by mistake.
+*/
+
+import connection.connections.{Conn}
+import connection.packets.{TRANSACTION}
+import connection.writing.{Writer}
+import queries.names.{identifier}
+import queries.requests.{headers}
+
+// Where a connection stands.
+enum Status {
+  Idle = "idle"
+  InTransaction = "transaction"
+}
+
+// How much a transaction sees of the others at work.
+enum Isolation {
+  ReadUncommitted = "read uncommitted"
+
+  // SQL Server's default.
+  ReadCommitted = "read committed"
+  RepeatableRead = "repeatable read"
+  Serializable = "serializable"
+
+  // What was there when it began, without locks: the database has to allow it (alter
+  // database ... set allow_snapshot_isolation on).
+  Snapshot = "snapshot"
+}
+
+// What is asked of the server's transactions.
+let BEGIN = 5
+let COMMIT = 7
+let ROLLBACK = 8
+
+extend Conn {
+  // Starts a transaction: what it does is seen by others only after `commit`, and
+  // `rollback` undoes it all.
+  fn begin(self) -> ! {
+    self.begin_at(0)?
+  }
+
+  // At an isolation level, which stays for what the connection does after it too.
+  fn begin_with(self, isolation: Isolation) -> ! {
+    self.begin_at(level(isolation))?
+  }
+
+  private fn begin_at(self, level: Int) -> ! {
+    self.one_connection("begin")?
+    if self.live.transaction.get() != 0 {
+      return Conflict("sqlserver: this connection is in a transaction already: use a savepoint inside it")
+    }
+    self.manage(BEGIN, level)?
+  }
+
+  fn commit(self) -> ! {
+    self.one_connection("commit")?
+    if self.live.transaction.get() == 0 {
+      return Conflict("sqlserver: there is no transaction to commit: the server undoes one by itself after some errors")
+    }
+    self.manage(COMMIT, 0)?
+  }
+
+  // Nothing to undo isn't an error: the server may have done it already.
+  fn rollback(self) -> ! {
+    self.one_connection("rollback")?
+    if self.live.transaction.get() != 0 {
+      self.manage(ROLLBACK, 0)?
+    }
+  }
+
+  // Asks it of the server: the kind, and for a new one its level, a name (none) and for
+  // the others whether another one begins at once (no).
+  private fn manage(self, what: Int, level: Int) -> ! {
+    var w = headers(Writer(), self)
+    w.int16(what)
+    if what == BEGIN {
+      w.byte(level)
+      w.byte(0)
+    } else {
+      w.byte(0)
+      w.byte(0)
+    }
+    let _ = self.asked(TRANSACTION, w.done(), none)?
+  }
+
+  // A point inside a transaction to roll back to, without undoing all of it. Its name
+  // has 32 letters at most.
+  fn savepoint(self, name: String) -> ! {
+    self.one_connection("savepoint")?
+    self.run("save transaction {identifier(name)?}")?
+  }
+
+  fn rollback_to(self, name: String) -> ! {
+    self.one_connection("rollback_to")?
+    self.run("rollback transaction {identifier(name)?}")?
+  }
+
+  private fn one_connection(self, what: String) -> ! {
+    match self.link {
+      Pooled(_) -> return Invalid("sqlserver: a transaction belongs to one connection: use db.transaction(...), or {what} on db.acquire()")
+      _ -> {}
+    }
+  }
+
+  // Runs `work` in a transaction: committed if it succeeds, rolled back if it fails (and
+  // the failure is given back). On a pool, one connection serves the whole of it.
+  fn transaction[T](self, work: fn(Conn) -> T!) -> T! {
+    self.with_one(fn(c) => c.transaction_here(0, work))
+  }
+
+  // `transaction` at an isolation level. A deadlock (error 1205) and a snapshot's conflict
+  // (3960) fail with Conflict: run it again.
+  fn transaction_with[T](self, isolation: Isolation, work: fn(Conn) -> T!) -> T! {
+    self.with_one(fn(c) => c.transaction_here(level(isolation), work))
+  }
+
+  private fn transaction_here[T](self, level: Int, work: fn(Conn) -> T!) -> T! {
+    self.begin_at(level)?
+    let out: T! = work(self)
+    match out {
+      // Undo, then fail with the same error. If even that can't reach the server, the
+      // server undoes it when the connection ends.
+      err(_) -> self.rollback() catch _ { self.link.shut() }
+      _ -> self.commit()?
+    }
+    if level > 0 {
+      // The level was for this one only, and the server keeps it.
+      self.run("set transaction isolation level read committed")?
+    }
+    out
+  }
+
+  // Where the connection stands.
+  fn status(self) -> Status {
+    self.live.transaction.get() == 0 ? Idle : InTransaction
+  }
+}
+
+private fn level(i: Isolation) -> Int {
+  match i {
+    ReadUncommitted -> 1
+    ReadCommitted -> 2
+    RepeatableRead -> 3
+    Serializable -> 4
+    Snapshot -> 5
+  }
+}

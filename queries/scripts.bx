@@ -1,0 +1,117 @@
+/*
+  Scripts as sqlcmd and the other tools take them: batches with GO between them.
+*/
+
+import connection.connections.{Conn}
+import queries.names.{from_the_program}
+
+extend Conn {
+  /*
+    Runs a script, one batch after the other, on one connection; gives how many rows it
+    changed. A line with only GO ends a batch, and GO 5 runs it five times. The first
+    batch that fails ends it: the ones before stay done, unless it's inside a transaction.
+  */
+  @sql(script)
+  fn run_script(self, script: String) -> Int! {
+    self.with_one(fn(c) => c.script_here(script))
+  }
+
+  @sql(script)
+  private fn script_here(self, script: String) -> Int! {
+    var changed = 0
+    for b in batches(script)? {
+      for _ in 0..b.times {
+        changed += self.run(from_the_program(b.sql))?
+      }
+    }
+    changed
+  }
+}
+
+type Batch {
+  sql: String
+  times: Int
+}
+
+// The batches of a script. A GO inside a text or a comment isn't one.
+fn batches(script: String) -> List[Batch]! {
+  var out: List[Batch] = []
+  var from = 0
+  var at = 0
+
+  // What is open: 0 nothing, the sign that closes a text or a name, or 42 for a comment.
+  var open = 0
+  var deep = 0
+
+  while at < script.len() {
+    let end = script.find("\n", at) ?? script.len()
+    if open == 0 {
+      let times = go_line(script.slice(at, end))?
+      if times >= 0 {
+        out = with_batch(out, script.slice(from, at), times)
+        at = end + 1
+        from = at < script.len() ? at : script.len()
+        continue
+      }
+    }
+
+    // What this line leaves open.
+    var i = at
+    while i < end {
+      let c = script.byte(i)
+      let next = i + 1 < end ? script.byte(i + 1) : 0
+      if open == 42 {
+        if c == 42 and next == 47 {
+          deep -= 1
+          open = deep == 0 ? 0 : 42
+          i += 1
+        } else if c == 47 and next == 42 {
+          deep += 1
+          i += 1
+        }
+      } else if open != 0 {
+        if c == open {
+          open = 0
+        }
+      } else if c == 45 and next == 45 {
+        break
+      } else if c == 47 and next == 42 {
+        open = 42
+        deep = 1
+        i += 1
+      } else if c == 39 or c == 34 {
+        open = c
+      } else if c == 91 {
+        open = 93
+      }
+      i += 1
+    }
+    at = end + 1
+  }
+
+  with_batch(out, script.slice(from, script.len()), 1)
+}
+
+private fn with_batch(list: List[Batch], sql: String, times: Int) -> List[Batch] {
+  var out = list
+  if sql.trim() != "" and times > 0 {
+    out.push(Batch(sql, times))
+  }
+  out
+}
+
+// How many times a GO line says; -1 when it isn't one.
+private fn go_line(line: String) -> Int! {
+  let words = line.replace("\t", " ").replace("\r", " ").trim().split(" ").filter(fn(w) => w != "")
+  if words.len() == 0 or words[0].lower() != "go" {
+    return -1
+  }
+  if words.len() == 1 or words[1].starts_with("--") {
+    return 1
+  }
+  let n = words[1].to_int() ?? -1
+  if n < 0 or n > 1_000_000 or words.len() > 2 and not words[2].starts_with("--") {
+    return Invalid("sqlserver: GO takes how many times, and nothing else")
+  }
+  n
+}

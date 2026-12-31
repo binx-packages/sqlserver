@@ -1,0 +1,162 @@
+/*
+  Taking what came apart. A server can write anything in a length, so
+  nothing here reads past the end: it notes that the bytes ran out.
+*/
+
+/*
+  A place in some bytes. Past the end everything reads as 0 or empty, and
+  `short` says so: more has to arrive, or the message is wrong.
+*/
+type Look {
+  data: Bytes
+  at: Int = 0
+  short: Bool = false
+
+  // True when `n` more bytes are there.
+  var fn has(self, n: Int) -> Bool {
+    if self.short or n < 0 or n > self.data.len() - self.at {
+      self.short = true
+      return false
+    }
+    true
+  }
+
+  var fn byte(self) -> Int {
+    let there = self.has(1)
+    if not there {
+      return 0
+    }
+    self.at += 1
+    self.data.byte(self.at - 1)
+  }
+
+  var fn int16(self) -> Int {
+    let there = self.has(2)
+    if not there {
+      return 0
+    }
+    self.at += 2
+    self.data.uint16_le(self.at - 2)
+  }
+
+  var fn int16_be(self) -> Int {
+    let there = self.has(2)
+    if not there {
+      return 0
+    }
+    self.at += 2
+    self.data.uint16_be(self.at - 2)
+  }
+
+  // Four bytes, never below 0.
+  var fn int32(self) -> Int {
+    let there = self.has(4)
+    if not there {
+      return 0
+    }
+    self.at += 4
+    self.data.uint32_le(self.at - 4)
+  }
+
+  var fn int64(self) -> Int {
+    let there = self.has(8)
+    if not there {
+      return 0
+    }
+    self.at += 8
+    self.data.int64_le(self.at - 8)
+  }
+
+  var fn bytes(self, n: Int) -> Bytes {
+    let there = self.has(n)
+    if not there {
+      return "".to_bytes()
+    }
+    self.at += n
+    self.data.slice(self.at - n, self.at)
+  }
+
+  var fn skip(self, n: Int) {
+    let there = self.has(n)
+    if there {
+      self.at += n
+    }
+  }
+
+  // Text of `n` UTF-16 units.
+  var fn text(self, n: Int) -> String {
+    let b = self.bytes(2 * n)
+    text16(b, 0, b.len())
+  }
+
+  // Text with its length before it, in one byte or in two.
+  var fn short_text(self) -> String {
+    let n = self.byte()
+    self.text(n)
+  }
+
+  var fn long_text(self) -> String {
+    let n = self.int16()
+    self.text(n)
+  }
+}
+
+/*
+  UTF-16 (lowest byte first) as text. Half of a pair that stands alone isn't a
+  character: it becomes the replacement character, as everywhere. A last odd
+  byte is left out.
+*/
+fn text16(b: Bytes, from: Int, to: Int) -> String {
+  var out: List[Byte] = []
+  put_text16(out, b, from, to).to_bytes().to_string_lossy()
+}
+
+private fn put_text16(start: List[Byte], b: Bytes, from: Int, to: Int) -> List[Byte] {
+  var out = start
+  var at = from
+  let end = to - (to - from) % 2
+
+  while at < end {
+    // Four plain letters at a time, most often.
+    while end - at >= 8 {
+      let four = b.int64_le(at)
+      if four & PLAIN != 0 {
+        break
+      }
+      out.push(four & 127)
+      out.push((four >> 16) & 127)
+      out.push((four >> 32) & 127)
+      out.push((four >> 48) & 127)
+      at += 8
+    }
+    if at >= end {
+      break
+    }
+
+    let c = b.uint16_le(at)
+    at += 2
+    if c < 128 {
+      out.push(c)
+    } else if c < 2048 {
+      out.push(192 | (c >> 6))
+      out.push(128 | (c & 63))
+    } else if c >= 55296 and c < 56320 and at < end and b.uint16_le(at) >= 56320 and b.uint16_le(at) < 57344 {
+      let code = 65536 + ((c - 55296) << 10) + (b.uint16_le(at) - 56320)
+      at += 2
+      out.push(240 | (code >> 18))
+      out.push(128 | ((code >> 12) & 63))
+      out.push(128 | ((code >> 6) & 63))
+      out.push(128 | (code & 63))
+    } else {
+      let one = c >= 55296 and c < 57344 ? 65533 : c
+      out.push(224 | (one >> 12))
+      out.push(128 | ((one >> 6) & 63))
+      out.push(128 | (one & 63))
+    }
+  }
+
+  out
+}
+
+// The bits that no plain letter has, in four of them.
+let PLAIN = -35_747_867_511_423_104

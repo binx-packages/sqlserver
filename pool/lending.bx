@@ -1,0 +1,70 @@
+/*
+  A connection taken from a pool, and given back.
+*/
+
+import connection.connections.{Conn}
+import pool.pooling.{Ask, borrow}
+import queries.names.{from_the_program}
+
+extend Conn {
+  // Takes a connection of the pool for yourself: for a prepared statement, a cancel, a
+  // temporary table, or several calls in a row on one connection. Give it back with
+  // `close()`.
+  fn acquire(self) -> Conn! {
+    match self.link {
+      Pooled(box) -> borrow_for(self, box)
+      _ -> Invalid("sqlserver: acquire takes a connection from a pool (sqlserver.pool)")
+    }
+  }
+
+  // What a session begins with: the program's own settings.
+  fn begin_session(self) -> ! {
+    if self.cfg.start != "" {
+      self.run(from_the_program(self.cfg.start))?
+    }
+  }
+}
+
+// Borrows a connection for `db`'s work: it has `db`'s tracer, time limit and notice.
+fn borrow_for(conn: Conn, box: Channel[Ask]) -> Conn! {
+  var c = borrow(box, conn.cfg.pool_timeout)?
+  let again = c.live.reset.get() == 1
+  c.cfg.query_timeout = conn.cfg.query_timeout
+  if again {
+    // The server cleans the session with this message, or with the first of the program.
+    c.begin_session() catch e {
+      give_back_after(c, box, e)
+      return e
+    }
+  }
+  c.tracer = conn.tracer
+  c.notice = conn.notice
+  c
+}
+
+// After a failure: a connection that it broke goes back to be closed.
+fn give_back_after(conn: Conn, box: Channel[Ask], e: Error) {
+  match e.fields["broken"] {
+    some(_) -> box.send(pooling.Give(conn.lent, false))
+    none -> lent_out(conn, box)
+  }
+}
+
+/*
+  Gives a borrowed connection back: a transaction left open is undone now, since it holds
+  locks; and the next message on it tells the server to clean the session (temporary
+  tables, settings, locks), before anyone else's question is read.
+*/
+fn lent_out(conn: Conn, box: Channel[Ask]) {
+  // Without its tracer: undoing it for the pool isn't a statement of the program.
+  var mine = conn
+  mine.tracer = none
+  mine.notice = none
+  mine.home = none
+  let clean = match mine.rollback() {
+    ok -> mine.live.busy.get() == 0
+    err(_) -> false
+  }
+  let _ = conn.live.reset.set(1)
+  box.send(pooling.Give(conn.lent, clean))
+}

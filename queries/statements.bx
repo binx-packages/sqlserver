@@ -1,0 +1,149 @@
+/*
+  Prepared statements: planned once by the server, run many times.
+*/
+
+import shared
+import connection.connections.{Conn}
+import connection.packets.{CALL}
+import connection.tracing.{trace_done, trace_failed, trace_start}
+import connection.writing.{Writer}
+import queries.answers.{Outcome}
+import queries.requests.{EXECUTE, Marked, PREPEXEC, UNPREPARE, declarations, headers, marked, with_names}
+import rows.blocks.{Block}
+import rows.rows.{Row}
+import rows.values.{Value, int32, null_of, null_value, text, values_of}
+
+extend Conn {
+  /*
+    A statement to run many times with different values: the server plans it at the first
+    run, and from then on only its number and the values travel. (A `query` with the same
+    SQL finds its plan again too: this saves sending and reading the SQL.) A statement
+    belongs to its connection: on a pool, prepare it on `db.acquire()`.
+  */
+  @sql(sql)
+  fn prepare(self, sql: String) -> Statement! {
+    match self.link {
+      Pooled(_) -> Invalid("sqlserver: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
+      _ -> Statement(self, sql, marked(sql), shared.table())
+    }
+  }
+}
+
+// Where the server puts a new statement's number.
+private fn new_number() -> Value {
+  null_of(values.Int32).out()
+}
+
+type Statement {
+  db: Conn
+  sql: String
+  private marked: Marked
+
+  // Its numbers on the server: one for each set of types that its values had.
+  private numbers: shared.Table[String, Int]
+
+  // Runs the statement with these values, and gives its rows.
+  @fills(blocks)
+  fn fetch(self, values: List[String?]) -> List[Row]! {
+    self.ran(values_of(values))?.rows()
+  }
+
+  @fills(blocks_with)
+  fn fetch_with(self, values: List[Value]) -> List[Row]! {
+    self.ran(values)?.rows()
+  }
+
+  // The same, as the server sent them, to fill a type of yours.
+  fn blocks(self, values: List[String?]) -> List[Block]! {
+    self.ran(values_of(values))?.blocks()
+  }
+
+  fn blocks_with(self, values: List[Value]) -> List[Block]! {
+    self.ran(values)?.blocks()
+  }
+
+  // Runs the statement with these values, and gives how many rows it changed.
+  fn apply(self, values: List[String?]) -> Int! {
+    self.ran(values_of(values))?.affected
+  }
+
+  fn apply_with(self, values: List[Value]) -> Int! {
+    self.ran(values)?.affected
+  }
+
+  // Frees the statement on the server.
+  fn release(self) -> ! {
+    for key in self.numbers.keys() {
+      match self.numbers.pull(key) {
+        some(number) -> {
+          var w = headers(Writer(), self.db)
+          w.int16(65535)
+          w.int16(UNPREPARE)
+          w.int16(0)
+          w.parameter(int32(number), "", self.db)?
+          let _ = self.db.asked(CALL, w.done(), none)?
+        }
+        // can't happen: only this statement takes them out, and it belongs to one process
+        none -> {}
+      }
+    }
+  }
+
+  private fn ran(self, values: List[Value]) -> Outcome! {
+    let token = trace_start(self.db, self.sql)
+    let out: Outcome! = self.run_now(values)
+    match out {
+      ok(o) -> trace_done(self.db, token, o.count())
+      err(e) -> trace_failed(self.db, token, e)
+    }
+    out
+  }
+
+  private fn run_now(self, values: List[Value]) -> Outcome! {
+    let named = with_names(self.marked.count, values)?
+    let conn = self.db.hiding(values)
+    let types = declarations(conn, named)?
+
+    match self.numbers.get(types) {
+      none -> {}
+      some(number) -> {
+        var w = headers(Writer(), conn)
+        w.int16(65535)
+        w.int16(EXECUTE)
+        w.int16(0)
+        w.parameter(int32(number), "", conn)?
+        for v in named {
+          w.parameter(v, "", conn)?
+        }
+        match conn.asked(CALL, w.done(), none) {
+          ok(out) -> return out
+          err(e) -> {
+            // 8179: the server doesn't know it any more (nothing ran). It's made again.
+            if (e.fields["code"] ?? "") != "8179" {
+              return e
+            }
+            self.numbers.forget(types)
+          }
+        }
+      }
+    }
+
+    // Planned and run in one trip.
+    var w = headers(Writer(), conn)
+    w.int16(65535)
+    w.int16(PREPEXEC)
+    w.int16(0)
+    w.parameter(new_number(), "", conn)?
+    w.parameter(named.len() == 0 ? null_value() : text(types), "", conn)?
+    w.parameter(text(self.marked.sql), "", conn)?
+    for v in named {
+      w.parameter(v, "", conn)?
+    }
+    let out = conn.asked(CALL, w.done(), none)?
+    match out.first_number() {
+      some(number) -> self.numbers.put(types, number)
+      none -> {}
+    }
+    out
+  }
+}

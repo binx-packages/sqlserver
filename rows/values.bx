@@ -1,0 +1,714 @@
+/*
+  Values for the server, each with its type.
+*/
+
+import math
+import time
+import connection.writing.{Writer, units, utf16}
+import rows.clocks.{Moment, local, offset_of, utc}
+import rows.collations.{page_bytes, page_of}
+import rows.kinds.{Kind, Shape, BINARY, BITN, DATE, DATETIME2, DATETIMEN, DATETIMEOFFSET, DECIMALN, FLOATN, GUID, INTN, MONEYN, NVARCHAR, TABLE, TIME, VARBINARY, VARCHAR, XML, clock_size, kind_name}
+
+/*
+  A value on its way to the server: `sqlserver.text("Laval")`. It can have a name
+  (`.named("city")` is `@city` in the SQL), be a procedure's answer (`.out()`), and be
+  secret (`.secret()`: a message or a trace never shows it).
+*/
+type Value {
+  // Never written out: `dump(value)` shows [hidden].
+  #[Sensitive]
+  private form: Form
+  name: String = ""
+  output: Bool = false
+  hidden: Bool = false
+
+  // `@name` in the SQL, or a procedure's parameter.
+  fn named(self, name: String) -> Value {
+    var v = self
+    v.name = name.starts_with("@") ? name.slice(1, name.len()) : name
+    v
+  }
+
+  // The procedure answers in it: `called.output` has it afterwards.
+  fn out(self) -> Value {
+    var v = self
+    v.output = true
+    v
+  }
+
+  // Hides its text in every message, should the server repeat it.
+  fn secret(self) -> Value {
+    var v = self
+    v.hidden = true
+    v
+  }
+
+  // The text to hide, for a secret value.
+  fn words(self) -> String {
+    match self.form {
+      Words(s) -> s
+      Narrow(s) -> s
+      Document(s) -> s
+      Whole(n, _) -> "{n}"
+      Exact(d, _) -> "{d}"
+      Raw(b) -> b.to_string() ?? b.hex()
+      Guid(s) -> s
+      _ -> ""
+    }
+  }
+}
+
+enum Form {
+  Null(kind: Kind)
+  Truth(yes: Bool)
+  Whole(n: Int, size: Int)
+  Number(x: Float)
+  Exact(d: Decimal, code: Int)
+  Words(s: String)
+  Narrow(s: String)
+  Raw(b: Bytes)
+
+  // A moment, and the type it goes as.
+  At(t: time.Time, code: Int)
+  Guid(s: String)
+  Document(s: String)
+  Many(table: Table)
+}
+
+// Rows for a table-valued parameter: the name of the table's type, and the rows.
+type Table {
+  name: String
+  rows: List[List[Value]]
+}
+
+// The types a NULL can have, for `null_of`.
+enum Type {
+  Bit = "bit"
+  TinyInt = "tinyint"
+  SmallInt = "smallint"
+  Int32 = "int"
+  BigInt = "bigint"
+  Real = "real"
+  Double = "float"
+  Numeric = "decimal"
+  Money = "money"
+  NVarChar = "nvarchar"
+  VarChar = "varchar"
+  VarBinary = "varbinary"
+  Date = "date"
+  Time = "time"
+  DateTime = "datetime"
+  DateTime2 = "datetime2"
+  DateTimeOffset = "datetimeoffset"
+  UniqueIdentifier = "uniqueidentifier"
+  Xml = "xml"
+}
+
+// ================================================================ making them
+
+// Text, as nvarchar.
+fn text(s: String) -> Value {
+  Value(Words(s))
+}
+
+// Text for a varchar column: an index on it is then used as it is. A character that
+// the database's code page doesn't have is refused.
+fn varchar(s: String) -> Value {
+  Value(Narrow(s))
+}
+
+fn integer(n: Int) -> Value {
+  Value(Whole(n, 8))
+}
+
+// A whole number of 4, 2 or 1 bytes: int, smallint, tinyint.
+fn int32(n: Int) -> Value {
+  Value(Whole(n, 4))
+}
+
+fn int16(n: Int) -> Value {
+  Value(Whole(n, 2))
+}
+
+fn tinyint(n: Int) -> Value {
+  Value(Whole(n, 1))
+}
+
+fn bit(yes: Bool) -> Value {
+  Value(Truth(yes))
+}
+
+fn real(x: Float) -> Value {
+  Value(Number(x))
+}
+
+fn decimal(d: Decimal) -> Value {
+  Value(Exact(d, DECIMALN))
+}
+
+fn money(d: Decimal) -> Value {
+  Value(Exact(d, MONEYN))
+}
+
+fn blob(b: Bytes) -> Value {
+  Value(Raw(b))
+}
+
+// A moment with its offset, as datetimeoffset. In a column without offsets it's UTC.
+fn moment(t: time.Time) -> Value {
+  Value(At(t, DATETIMEOFFSET))
+}
+
+// What the clocks of `t`'s own place read, without the place: datetime2, the older
+// datetime, only the day, only the time of day.
+fn datetime2(t: time.Time) -> Value {
+  Value(At(t, DATETIME2))
+}
+
+fn datetime(t: time.Time) -> Value {
+  Value(At(t, DATETIMEN))
+}
+
+fn date(t: time.Time) -> Value {
+  Value(At(t, DATE))
+}
+
+fn clock(t: time.Time) -> Value {
+  Value(At(t, TIME))
+}
+
+// A uniqueidentifier from its text: "6f9619ff-8b86-d011-b42d-00c04fc964ff".
+fn guid(s: String) -> Value {
+  Value(Guid(s))
+}
+
+fn xml(s: String) -> Value {
+  Value(Document(s))
+}
+
+fn null_value() -> Value {
+  null_of(NVarChar)
+}
+
+// A NULL of a type, for where the server can't turn a text's NULL into it (varbinary)
+// and for a procedure's answers.
+fn null_of(kind: Type) -> Value {
+  Value(Null(match kind {
+    Bit -> Kind(BITN, kinds.Small, 1, 1)
+    TinyInt -> Kind(INTN, kinds.Small, 1, 1)
+    SmallInt -> Kind(INTN, kinds.Small, 2, 2)
+    Int32 -> Kind(INTN, kinds.Small, 4, 4)
+    BigInt -> Kind(INTN, kinds.Small, 8, 8)
+    Real -> Kind(FLOATN, kinds.Small, 4, 4)
+    Double -> Kind(FLOATN, kinds.Small, 8, 8)
+    // Room for what an answer may be: 28 digits before the point and 10 after.
+    Numeric -> Kind(DECIMALN, kinds.Small, 0, 17, 38, 10)
+    Money -> Kind(MONEYN, kinds.Small, 8, 8)
+    NVarChar -> Kind(NVARCHAR, kinds.Medium, 0, 8000)
+    VarChar -> Kind(VARCHAR, kinds.Medium, 0, 8000)
+    VarBinary -> Kind(VARBINARY, kinds.Medium, 0, 8000)
+    Date -> Kind(DATE, kinds.Small, 3, 3)
+    Time -> Kind(TIME, kinds.Small, 5, 5, 7, 7)
+    DateTime -> Kind(DATETIMEN, kinds.Small, 8, 8)
+    DateTime2 -> Kind(DATETIME2, kinds.Small, 8, 8, 7, 7)
+    DateTimeOffset -> Kind(DATETIMEOFFSET, kinds.Small, 10, 10, 7, 7)
+    UniqueIdentifier -> Kind(GUID, kinds.Small, 16, 16)
+    Xml -> Kind(XML, kinds.Pieces, 0, 65535)
+  }))
+}
+
+// Rows for a parameter whose type is a table (`create type dbo.Ids as table ...`).
+fn table(type_name: String, rows: List[List[Value]]) -> Value {
+  Value(Many(Table(type_name, rows)))
+}
+
+// The values of a list of texts, as `query(sql, ["Laval", none])` takes them.
+fn values_of(list: List[String?]) -> List[Value] {
+  list.map(fn(v) => match v {
+    some(s) -> text(s)
+    none -> null_value()
+  })
+}
+
+// The rows of a table value: none for any other.
+fn table_of(v: Value) -> Table? {
+  match v.form {
+    Many(t) -> t
+    _ -> none
+  }
+}
+
+// ================================================================ the type of each
+
+/*
+  The type a value goes as. Texts, bytes and decimals go in a few sizes only: the
+  server keeps a plan for each set of types it sees, and would keep one for each length.
+*/
+fn kind_of(v: Value, collation: Bytes) -> Kind {
+  match v.form {
+    Null(k) -> with_collation(k, collation)
+    Truth(_) -> Kind(BITN, kinds.Small, 1, 1)
+    Whole(_, size) -> Kind(INTN, kinds.Small, size, size)
+    Number(_) -> Kind(FLOATN, kinds.Small, 8, 8)
+    Exact(d, code) -> code == MONEYN ? Kind(MONEYN, kinds.Small, 8, 8) : decimal_kind("{d}")
+    Words(s) -> with_collation(sized(NVARCHAR, 2 * units(s)), collation)
+    Narrow(s) -> with_collation(sized(VARCHAR, s.len()), collation)
+    Raw(b) -> sized(VARBINARY, b.len())
+    At(_, code) -> clock_kind(code)
+    Guid(_) -> Kind(GUID, kinds.Small, 16, 16)
+    Document(_) -> Kind(XML, kinds.Pieces, 0, 65535)
+    Many(_) -> Kind(TABLE, kinds.Pieces)
+  }
+}
+
+private fn sized(code: Int, bytes: Int) -> Kind {
+  bytes <= 8000 ? Kind(code, kinds.Medium, 0, 8000) : Kind(code, kinds.Pieces, 0, 65535)
+}
+
+private fn with_collation(k: Kind, collation: Bytes) -> Kind {
+  if k.type != NVARCHAR and k.type != VARCHAR {
+    return k
+  }
+  var out = k
+  out.collation = collation
+  out.page = page_of(collation)
+  out
+}
+
+private fn clock_kind(code: Int) -> Kind {
+  match code {
+    0x28 -> Kind(DATE, kinds.Small, 3, 3)
+    0x6F -> Kind(DATETIMEN, kinds.Small, 8, 8)
+    0x29 -> Kind(TIME, kinds.Small, 5, 5, 7, 7)
+    0x2A -> Kind(DATETIME2, kinds.Small, 8, 8, 7, 7)
+    _ -> Kind(DATETIMEOFFSET, kinds.Small, 10, 10, 7, 7)
+  }
+}
+
+// The digits of "-19.99" without its sign and point, how many come after the point.
+type Digits {
+  below: Bool
+  all: String
+  scale: Int
+}
+
+private fn digits_of(text: String) -> Digits {
+  let below = text.starts_with("-")
+  let plain = below ? text.slice(1, text.len()) : text
+  let point = plain.find(".") ?? plain.len()
+  let after = point < plain.len() ? plain.slice(point + 1, plain.len()) : ""
+  Digits(below, plain.slice(0, point) + after, after.len())
+}
+
+private fn decimal_kind(text: String) -> Kind {
+  let d = digits_of(text)
+  let n = d.all.len()
+  let precision = n <= 9 ? 9 : (n <= 19 ? 19 : (n <= 28 ? 28 : 38))
+  Kind(DECIMALN, kinds.Small, 0, bytes_for(precision), precision, d.scale)
+}
+
+private fn bytes_for(precision: Int) -> Int {
+  precision <= 9 ? 5 : (precision <= 19 ? 9 : (precision <= 28 ? 13 : 17))
+}
+
+/*
+  The one type for a column of values, in a table that goes as a parameter: as wide as the
+  widest of them.
+*/
+fn column_kind(values: List[Value], collation: Bytes) -> Kind! {
+  var out: Kind? = none
+  for v in values {
+    match v.form {
+      Null(_) -> continue
+      _ -> {}
+    }
+    let k = kind_of(v, collation)
+    let old: Kind = match out {
+      some(o) -> o
+      none -> {
+        out = k
+        continue
+      }
+    }
+    if old.type != k.type {
+      return Invalid("sqlserver: a column of a table has values of one type, not {declared(old)} and {declared(k)}")
+    }
+
+    var wide = k.most > old.most or k.size > old.size ? k : old
+    if k.type == DECIMALN {
+      let whole = k.precision - k.scale > old.precision - old.scale ? k.precision - k.scale : old.precision - old.scale
+      let scale = k.scale > old.scale ? k.scale : old.scale
+      let precision = whole + scale > 38 ? 38 : whole + scale
+      wide = Kind(DECIMALN, kinds.Small, 0, bytes_for(precision), precision, scale)
+    }
+    out = wide
+  }
+  // Nothing but NULLs: their type, or a text's.
+  out ?? (values.len() > 0 ? kind_of(values[0], collation) : kind_of(null_value(), collation))
+}
+
+// The type in the SQL's declarations: "nvarchar(4000)", "decimal(9,2)".
+fn declared(k: Kind) -> String {
+  let name = kind_name(k.type, k.most)
+  match k.type {
+    0xE7, 0xEF -> "{name}({k.most == 65535 ? "max" : "{k.most / 2}"})"
+    0xA7, 0xAF, 0xA5, 0xAD -> "{name}({k.most == 65535 ? "max" : "{k.most}"})"
+    0x6A -> "{name}({k.precision},{k.scale})"
+    0x29, 0x2A, 0x2B -> "{name}({k.scale})"
+    _ -> name
+  }
+}
+
+// ================================================================ writing them
+
+// What doesn't fit where it goes. The value isn't in the message.
+private fn unfit(k: Kind, why: String) -> Error {
+  Invalid("sqlserver: a value can't go as {declared(k)}: {why}")
+}
+
+extend Writer {
+  // A value in the form that type `k` has on the wire: its length, and it.
+  var fn value(self, v: Value, k: Kind) -> ! {
+    match v.form {
+      Null(_) -> {
+        match k.shape {
+          Medium -> self.int16(65535)
+          Pieces -> self.int64(-1)
+          Fixed -> return unfit(k, "the column takes no NULL")
+          _ -> self.byte(0)
+        }
+        return
+      }
+      Raw(_) -> {
+        if k.type != VARBINARY and k.type != BINARY {
+          return unfit(k, "it's bytes")
+        }
+      }
+      _ -> {}
+    }
+
+    match k.type {
+      0x26 -> {
+        let n = whole_of(v.form, k)?
+        let half = k.size == 8 ? 0 : 1 << (8 * k.size - 1)
+        let fits = k.size == 8 or (k.size == 1 ? n >= 0 and n < 256 : n >= -half and n < half)
+        if not fits {
+          return unfit(k, "it's too large")
+        }
+        self.size_of(k)
+        for i in 0..k.size {
+          self.byte(n >> (8 * i))
+        }
+      }
+
+      0x68 -> {
+        let n = whole_of(v.form, k)?
+        if n != 0 and n != 1 {
+          return unfit(k, "it's neither 0 nor 1")
+        }
+        self.size_of(k)
+        self.byte(n)
+      }
+
+      0x6D -> self.float(v.form, k)?
+      0x6A, 0x6E -> self.exact(v.form, k)?
+      0x28, 0x29, 0x2A, 0x2B, 0x6F -> self.clock(v.form, k)?
+
+      0x24 -> {
+        self.byte(16)
+        self.bytes(guid_bytes(plain(v.form), k)?)
+      }
+
+      0xE7, 0xEF, 0xF1 -> self.sized(utf16(plain(v.form)), k)?
+      0xA7, 0xAF -> self.sized(narrow(plain(v.form), k)?, k)?
+
+      0xA5, 0xAD -> {
+        let b = match v.form {
+          Raw(b) -> b
+          _ -> return unfit(k, "it isn't bytes")
+        }
+        self.sized(b, k)?
+      }
+
+      _ -> return unfit(k, "this type can't be sent")
+    }
+  }
+
+  // The length, for a type that has one before each value.
+  private var fn size_of(self, k: Kind) {
+    if k.shape != kinds.Fixed {
+      self.byte(k.size)
+    }
+  }
+
+  // Bytes with their length in two bytes, or in pieces.
+  private var fn sized(self, b: Bytes, k: Kind) -> ! {
+    if k.shape == kinds.Medium {
+      if b.len() > k.most {
+        return unfit(k, "it's too long")
+      }
+      self.int16(b.len())
+      self.bytes(b)
+      return
+    }
+    self.int64(b.len())
+    if b.len() > 0 {
+      self.int32(b.len())
+      self.bytes(b)
+    }
+    self.int32(0)
+  }
+
+  private var fn float(self, f: Form, k: Kind) -> ! {
+    let x = float_of(f, k)?
+    self.size_of(k)
+    if k.size == 4 {
+      self.int32(math.float32_bits(x))
+    } else {
+      self.int64(math.float_bits(x))
+    }
+  }
+
+  // decimal, money and smallmoney: a whole number, and where its point is.
+  private var fn exact(self, f: Form, k: Kind) -> ! {
+    let d = match plain(f).to_decimal() {
+      some(d) -> digits_of("{d}")
+      none -> return unfit(k, "it isn't a number")
+    }
+    let scale = k.type == MONEYN ? 4 : k.scale
+
+    // Digits past the column's are zeros, or the number would change.
+    var all = d.all
+    if d.scale > scale {
+      let cut = all.len() - (d.scale - scale)
+      for i in cut..all.len() {
+        if all.byte(i) != 48 {
+          return unfit(k, "it has more digits after the point: round it first")
+        }
+      }
+      all = all.slice(0, cut)
+    } else {
+      all = all + "0".repeat(scale - d.scale)
+    }
+
+    var parts = number_of(all)
+    if k.type == MONEYN {
+      let most = k.size == 4 ? 0x7FFF_FFFF : 0x7FFF_FFFF_FFFF_FFFF
+      if parts[2] != 0 or parts[3] != 0 or parts[1] >= 0x8000_0000 or ((parts[1] << 32) | parts[0]) > most {
+        return unfit(k, "it's too large")
+      }
+      let n = (parts[1] << 32) | parts[0]
+      let signed = d.below ? -n : n
+      self.size_of(k)
+      if k.size == 8 {
+        self.int32((signed >> 32) & 0xFFFF_FFFF)
+      }
+      self.int32(signed & 0xFFFF_FFFF)
+      return
+    }
+
+    if without_zeros(all).len() > k.precision {
+      return unfit(k, "it has too many digits")
+    }
+    let size = bytes_for(k.precision)
+    self.byte(size)
+    self.byte(d.below ? 0 : 1)
+    for i in 0..(size - 1) / 4 {
+      self.int32(parts[i])
+    }
+  }
+
+  private var fn clock(self, f: Form, k: Kind) -> ! {
+    // A moment is UTC where there's no offset; any other is what its clocks read.
+    let at = match f {
+      At(t, code) -> Instant(code == DATETIMEOFFSET ? utc(t) : local(t), t)
+      _ -> {
+        match time.parse(plain(f)) {
+          ok(t) -> Instant(utc(t), t)
+          err(_) -> return unfit(k, "it isn't a date or a time")
+        }
+      }
+    }
+    var days = at.m.days
+    var ns = at.m.ns
+
+    if k.type == DATETIMEN {
+      let old = days - 693_595
+      if k.size == 4 {
+        // Whole minutes, to the nearest.
+        let minutes = (ns + 30_000_000_000) / 60_000_000_000
+        let day = old + minutes / 1440
+        if day < 0 or day > 65535 {
+          return unfit(k, "it's before 1900 or after June 2079")
+        }
+        self.size_of(k)
+        self.int16(day)
+        self.int16(minutes % 1440)
+        return
+      }
+      // 300 parts in a second.
+      let parts = (ns / 1000 * 3 + 5_000) / 10_000
+      if old < -53_690 {
+        return unfit(k, "it's before 1753")
+      }
+      self.size_of(k)
+      self.int32((old + parts / 25_920_000) & 0xFFFF_FFFF)
+      self.int32(parts % 25_920_000)
+      return
+    }
+
+    self.byte(k.size)
+    if k.type != DATE {
+      if k.type == DATETIMEOFFSET {
+        let u = utc(at.t)
+        days = u.days
+        ns = u.ns
+      }
+      var part = ns
+      for _ in k.scale..9 {
+        part /= 10
+      }
+      for i in 0..clock_size(k.scale) {
+        self.byte(part >> (8 * i))
+      }
+    }
+    if k.type != TIME {
+      self.byte(days)
+      self.byte(days >> 8)
+      self.byte(days >> 16)
+    }
+    if k.type == DATETIMEOFFSET {
+      self.int16((offset_of(at.t) / 60) & 65535)
+    }
+  }
+}
+
+// A moment, and what the clocks read there.
+private type Instant {
+  m: Moment
+  t: time.Time
+}
+
+// ---------------------------------------------------------------- one form from another
+
+// A value as its text: what a column of another type is made from.
+private fn plain(f: Form) -> String {
+  match f {
+    Truth(yes) -> yes ? "1" : "0"
+    Whole(n, _) -> "{n}"
+    Number(x) -> "{x}"
+    Exact(d, _) -> "{d}"
+    Words(s) -> s
+    Narrow(s) -> s
+    Guid(s) -> s
+    Document(s) -> s
+    At(t, code) -> clock_words(t, code)
+    _ -> ""
+  }
+}
+
+// Seven digits of a second, the most that the server keeps.
+private fn nanos_cut(s: String) -> String {
+  s.slice(0, s.len() - 2)
+}
+
+private fn clock_words(t: time.Time, code: Int) -> String {
+  match code {
+    0x28 -> t.format("YYYY-MM-DD")
+    0x29 -> nanos_cut(t.format("HH:mm:ss.SSSSSSSSS"))
+    0x2B -> t.iso()
+    _ -> nanos_cut(t.format("YYYY-MM-DD HH:mm:ss.SSSSSSSSS"))
+  }
+}
+
+private fn whole_of(f: Form, k: Kind) -> Int! {
+  let s = plain(f)
+  match s {
+    "true" -> return 1
+    "false" -> return 0
+    _ -> {}
+  }
+  // 12.00 is whole, 12.50 isn't.
+  let point = s.find(".") ?? s.len()
+  let rest = without_zeros(point < s.len() ? s.slice(point + 1, s.len()) : "")
+  match s.slice(0, point).to_int() {
+    some(n) -> {
+      if rest != "" {
+        return unfit(k, "it isn't a whole number")
+      }
+      n
+    }
+    none -> return unfit(k, "it isn't a whole number")
+  }
+}
+
+private fn float_of(f: Form, k: Kind) -> Float! {
+  match f {
+    Number(x) -> return x
+    _ -> {}
+  }
+  match plain(f).to_float() {
+    some(x) -> x
+    none -> return unfit(k, "it isn't a number")
+  }
+}
+
+private fn narrow(s: String, k: Kind) -> Bytes! {
+  match page_bytes(s, k.page) {
+    some(b) -> b
+    none -> return unfit(k, "it has a character that the collation's code page doesn't")
+  }
+}
+
+// The 16 bytes of "6f9619ff-8b86-d011-b42d-00c04fc964ff", in braces or not.
+private fn guid_bytes(s: String, k: Kind) -> Bytes! {
+  let trimmed = s.starts_with("\{") and s.ends_with("\}") ? s.slice(1, s.len() - 1) : s
+  let hex = trimmed.replace("-", "").lower()
+  if hex.len() != 32 or trimmed.len() != 32 and (trimmed.len() != 36 or trimmed.split("-").map(fn(p) => p.len()) != [8, 4, 4, 4, 12]) {
+    return unfit(k, "it isn't 32 hexadecimal digits")
+  }
+  let order = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+  var out: List[Byte] = []
+  for i in order {
+    let high = nibble(hex.byte(2 * i))
+    let low = nibble(hex.byte(2 * i + 1))
+    if high < 0 or low < 0 {
+      return unfit(k, "it isn't 32 hexadecimal digits")
+    }
+    out.push(high * 16 + low)
+  }
+  out.to_bytes()
+}
+
+private fn nibble(c: Int) -> Int {
+  c >= 48 and c <= 57 ? c - 48 : (c >= 97 and c <= 102 ? c - 87 : -1)
+}
+
+// Digits as a whole number in four parts of 32 bits, the lowest first.
+private fn number_of(digits: String) -> List[Int] {
+  var parts = [0, 0, 0, 0]
+  var at = 0
+  while at < digits.len() {
+    let end = at + 9 < digits.len() ? at + 9 : digits.len()
+    var carry = digits.slice(at, end).to_int() ?? 0
+    var times = 1
+    for _ in at..end {
+      times *= 10
+    }
+    for i in 0..4 {
+      let n = parts[i] * times + carry
+      parts[i] = n & 0xFFFF_FFFF
+      carry = n >> 32
+    }
+    at = end
+  }
+  parts
+}
+
+private fn without_zeros(digits: String) -> String {
+  var at = 0
+  while at < digits.len() and digits.byte(at) == 48 {
+    at += 1
+  }
+  digits.slice(at, digits.len())
+}

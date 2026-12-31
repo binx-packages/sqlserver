@@ -1,0 +1,171 @@
+/*
+  Packets: every message travels in pieces with 8 bytes before each one.
+
+    kind (1)  state (1)  length with these 8, highest byte first (2)
+    the session's number (2)  the packet's number (1)  0 (1)
+*/
+
+import connection.links.{Link}
+import connection.reading.{Look}
+import connection.writing.{octets}
+
+// What a message is.
+let BATCH = 1
+let CALL = 3
+let ANSWER = 4
+let ATTENTION = 6
+let BULK = 7
+let TOKEN = 8
+let TRANSACTION = 14
+let LOGIN = 16
+let PROOF = 17
+let PRELOGIN = 18
+
+// A packet's state: the message's last one, and "clean the session first".
+let LAST = 1
+let RESET = 8
+
+// Every packet before the login is agreed, and the most one can be: inside
+// TLS each packet goes in a record of its own, which holds 16,384 bytes.
+let FIRST_SIZE = 4096
+let SMALLEST = 512
+let LARGEST = 32767
+let LARGEST_SEALED = 16383
+
+fn head(kind: Int, state: Int, size: Int, number: Int) -> Bytes {
+  octets([kind, state, size >> 8, size & 255, 0, 0, number & 255, 0])
+}
+
+// One packet with `part` in it.
+fn packet(kind: Int, state: Int, number: Int, part: Bytes) -> Bytes {
+  head(kind, state, part.len() + 8, number) + part
+}
+
+/*
+  Sends a whole message in packets of `size` bytes. `reset`: the server
+  cleans the session before it reads this message.
+*/
+fn send_message(link: Link, kind: Int, body: Bytes, size: Int, reset: Bool, deadline: Int) -> ! {
+  let most = size - 8
+  var at = 0
+  var number = 1
+
+  while true {
+    let end = body.len() - at > most ? at + most : body.len()
+    let state = (end == body.len() ? LAST : 0) | (reset and at == 0 ? RESET : 0)
+    link.send(packet(kind, state, number, body.slice(at, end)), deadline)
+    at = end
+    number += 1
+    if at == body.len() {
+      break
+    }
+  }
+}
+
+/*
+  A server's message being read. `data` holds what its packets carried, one
+  after the other, and `at` is how much of it is done with; `raw` is what
+  arrived and isn't taken apart yet.
+*/
+type Incoming {
+  link: Link
+  deadline: Int
+
+  // The most bytes that may come in all; 0 for no limit.
+  most: Int
+  data: Bytes = "".to_bytes()
+  at: Int = 0
+  raw: Bytes = "".to_bytes()
+
+  // The message's last packet is in `data`.
+  ended: Bool = false
+  total: Int = 0
+
+  // A message that starts after this one: what's read of it so far stays.
+  var fn next_message(self) {
+    self.data = "".to_bytes()
+    self.at = 0
+    self.ended = false
+  }
+
+  // The message must be over: whoever asks has nothing more to say.
+  var fn finish(self) -> ! {
+    self.gather(1)?
+    if self.left() > 0 {
+      return garbled("something follows its question")
+    }
+  }
+
+  fn left(self) -> Int {
+    self.data.len() - self.at
+  }
+
+  // What's left, to look at.
+  fn look(self) -> Look {
+    Look(self.data, self.at)
+  }
+
+  /*
+    Reads until `wanted` bytes are left in `data`, or the message ends. What's
+    there moves once, not at every piece that arrives.
+  */
+  var fn gather(self, wanted: Int) -> ! {
+    if self.left() >= wanted or self.ended {
+      return
+    }
+    var out = self.data.slice(self.at, self.data.len()).to_list()
+
+    while not self.ended and out.len() < wanted {
+      // The packets that are whole.
+      var from = 0
+      while not self.ended and self.raw.len() - from >= 8 {
+        let size = self.raw.uint16_be(from + 2)
+        if self.raw.byte(from) != ANSWER or size < 8 {
+          return garbled("what came isn't a packet of an answer")
+        }
+        if self.raw.len() - from < size {
+          break
+        }
+        out.append(self.raw.slice(from + 8, from + size))
+        self.ended = self.raw.byte(from + 1) & LAST != 0
+        self.total += size
+        from += size
+      }
+      if from > 0 {
+        self.raw = self.raw.slice(from, self.raw.len())
+      }
+      if self.most > 0 and self.total > self.most {
+        return Unavailable("sqlserver: the answer is larger than max_answer allows ({self.most} bytes): ask for less, read it with `each`, or raise max_answer", {"limit": "max_answer"})
+      }
+
+      if not self.ended and out.len() < wanted {
+        let got = self.link.recv(self.deadline) catch e {
+          // What's read of the message stays: who stops it looks for its end.
+          self.data = out.to_bytes()
+          self.at = 0
+          return e
+        }
+        match got {
+          some(more) -> self.raw = self.raw.len() == 0 ? more : self.raw + more
+          none -> return Unavailable("sqlserver: the server closed the connection", {"broken": "yes"})
+        }
+      }
+    }
+
+    self.data = out.to_bytes()
+    self.at = 0
+  }
+
+  // As `gather`, for bytes that have to be there.
+  var fn need(self, wanted: Int) -> ! {
+    self.gather(wanted)?
+    if self.left() < wanted {
+      return garbled("an answer ended in the middle of something")
+    }
+  }
+}
+
+// What a server says makes no sense: nothing after it can be trusted.
+fn garbled(why: String) -> Error {
+  Unavailable("sqlserver: the server sent something that isn't right: {why}", {"broken": "yes"})
+}

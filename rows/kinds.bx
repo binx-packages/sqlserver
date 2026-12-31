@@ -1,0 +1,247 @@
+/*
+  The types of columns and values, as the protocol describes them.
+*/
+
+import connection.reading.{Look}
+import connection.writing.{Writer}
+import rows.collations.{page_of}
+
+// What a type is called on the wire.
+let NOTHING = 0x1F
+let GUID = 0x24
+let INTN = 0x26
+let DATE = 0x28
+let TIME = 0x29
+let DATETIME2 = 0x2A
+let DATETIMEOFFSET = 0x2B
+let BITN = 0x68
+let DECIMALN = 0x6A
+let NUMERICN = 0x6C
+let FLOATN = 0x6D
+let MONEYN = 0x6E
+let DATETIMEN = 0x6F
+let IMAGE = 0x22
+let OLD_TEXT = 0x23
+let OLD_NTEXT = 0x63
+let VARIANT = 0x62
+let VARBINARY = 0xA5
+let VARCHAR = 0xA7
+let BINARY = 0xAD
+let CHAR = 0xAF
+let NVARCHAR = 0xE7
+let NCHAR = 0xEF
+let UDT = 0xF0
+let XML = 0xF1
+let TABLE = 0xF3
+
+// How a value's length is written.
+enum Shape {
+  // No length: always as many bytes.
+  Fixed = "0"
+
+  // One byte of length, 0 for NULL.
+  Small = "1"
+
+  // Two bytes, 65535 for NULL.
+  Medium = "2"
+
+  // Eight bytes for the whole, then pieces: varchar(max) and the like.
+  Pieces = "3"
+
+  // Four bytes, 0 for NULL: sql_variant.
+  Large = "4"
+
+  // text, ntext and image: a pointer and a time before the length.
+  Old = "5"
+}
+
+type Kind {
+  type: Int
+  shape: Shape
+
+  // The bytes of every value, when they're all the same; the most it can take.
+  size: Int = 0
+  most: Int = 0
+  precision: Int = 0
+  scale: Int = 0
+
+  // For text: its collation, and the code page of it.
+  collation: Bytes = "".to_bytes()
+  page: Int = 0
+}
+
+// The bytes of a time with this many digits after the second.
+fn clock_size(scale: Int) -> Int {
+  scale < 3 ? 3 : (scale < 5 ? 4 : 5)
+}
+
+// ================================================================ reading a description
+
+extend Look {
+  /*
+    A type's description. `none`: a type that doesn't exist, or numbers that it
+    can't have. (With `short` set it means nothing yet.)
+  */
+  var fn kind(self) -> Kind? {
+    let code = self.byte()
+    match code {
+      0x1F -> Kind(NOTHING, Fixed)
+      0x30 -> Kind(INTN, Fixed, 1, 1)
+      0x32 -> Kind(BITN, Fixed, 1, 1)
+      0x34 -> Kind(INTN, Fixed, 2, 2)
+      0x38 -> Kind(INTN, Fixed, 4, 4)
+      0x7F -> Kind(INTN, Fixed, 8, 8)
+      0x3A -> Kind(DATETIMEN, Fixed, 4, 4)
+      0x3D -> Kind(DATETIMEN, Fixed, 8, 8)
+      0x3B -> Kind(FLOATN, Fixed, 4, 4)
+      0x3E -> Kind(FLOATN, Fixed, 8, 8)
+      0x7A -> Kind(MONEYN, Fixed, 4, 4)
+      0x3C -> Kind(MONEYN, Fixed, 8, 8)
+      0x28 -> Kind(DATE, Small, 3, 3)
+
+      0x24, 0x26, 0x68, 0x6D, 0x6E, 0x6F -> {
+        let size = self.byte()
+        let right = match code {
+          0x24 -> size == 16
+          0x26 -> size == 1 or size == 2 or size == 4 or size == 8
+          0x68 -> size == 1
+          _ -> size == 4 or size == 8
+        }
+        right ? Kind(code, Small, size, size) : none
+      }
+
+      0x29, 0x2A, 0x2B -> {
+        let scale = self.byte()
+        let size = clock_size(scale) + (code == TIME ? 0 : (code == DATETIME2 ? 3 : 5))
+        scale <= 7 ? Kind(code, Small, size, size, 7, scale) : none
+      }
+
+      0x37, 0x3F, 0x6A, 0x6C -> {
+        let size = self.byte()
+        let precision = self.byte()
+        let scale = self.byte()
+        size <= 17 and precision <= 38 and scale <= precision ? Kind(DECIMALN, Small, 0, size, precision, scale) : none
+      }
+
+      0xA5, 0xAD -> {
+        let most = self.int16()
+        Kind(code, most == 65535 ? Pieces : Medium, 0, most)
+      }
+
+      0xA7, 0xAF, 0xE7, 0xEF -> {
+        let most = self.int16()
+        let collation = self.bytes(5)
+        Kind(code, most == 65535 ? Pieces : Medium, 0, most, 0, 0, collation, page(collation))
+      }
+
+      0xF1 -> {
+        // The names of a schema, when it has one.
+        let named = self.byte()
+        if named != 0 {
+          let _ = self.short_text()
+          let _ = self.short_text()
+          let _ = self.long_text()
+        }
+        Kind(XML, Pieces, 0, 65535)
+      }
+
+      0xF0 -> {
+        // The most bytes, the names of its database, schema and type, and
+        // the name of its class.
+        let most = self.int16()
+        let _ = self.short_text()
+        let _ = self.short_text()
+        let _ = self.short_text()
+        let _ = self.long_text()
+        Kind(UDT, Pieces, 0, most)
+      }
+
+      0x62 -> {
+        let most = self.int32()
+        Kind(VARIANT, Large, 0, most)
+      }
+
+      0x22 -> {
+        let most = self.int32()
+        Kind(IMAGE, Old, 0, most)
+      }
+
+      0x23, 0x63 -> {
+        let most = self.int32()
+        let collation = self.bytes(5)
+        Kind(code, Old, 0, most, 0, 0, collation, page(collation))
+      }
+
+      _ -> none
+    }
+  }
+}
+
+private fn page(collation: Bytes) -> Int {
+  collation.len() == 5 ? page_of(collation) : 0
+}
+
+// ================================================================ writing a description
+
+extend Writer {
+  // The same description, for a value of ours.
+  var fn kind(self, k: Kind) {
+    if k.shape == Fixed {
+      self.byte(match k.type {
+        0x26 -> k.size == 1 ? 0x30 : (k.size == 2 ? 0x34 : (k.size == 4 ? 0x38 : 0x7F))
+        0x68 -> 0x32
+        0x6D -> k.size == 4 ? 0x3B : 0x3E
+        0x6E -> k.size == 4 ? 0x7A : 0x3C
+        _ -> k.size == 4 ? 0x3A : 0x3D
+      })
+      return
+    }
+    self.byte(k.type)
+    match k.type {
+      0x28 -> {}
+      0x29, 0x2A, 0x2B -> self.byte(k.scale)
+      0x6A -> {
+        self.byte(k.most)
+        self.byte(k.precision)
+        self.byte(k.scale)
+      }
+      0xA5, 0xAD -> self.int16(k.most)
+      0xA7, 0xAF, 0xE7, 0xEF -> {
+        self.int16(k.most)
+        self.bytes(k.collation)
+      }
+      0xF1 -> self.byte(0)
+      _ -> self.byte(k.most)
+    }
+  }
+}
+
+// What a type is called in SQL and in messages.
+fn kind_name(code: Int, most: Int) -> String {
+  match code {
+    0x24 -> "uniqueidentifier"
+    0x26 -> most == 1 ? "tinyint" : (most == 2 ? "smallint" : (most == 4 ? "int" : "bigint"))
+    0x28 -> "date"
+    0x29 -> "time"
+    0x2A -> "datetime2"
+    0x2B -> "datetimeoffset"
+    0x68 -> "bit"
+    0x6A -> "decimal"
+    0x6D -> most == 4 ? "real" : "float"
+    0x6E -> most == 4 ? "smallmoney" : "money"
+    0x6F -> most == 4 ? "smalldatetime" : "datetime"
+    0x22 -> "image"
+    0x23 -> "text"
+    0x63 -> "ntext"
+    0x62 -> "sql_variant"
+    0xA5 -> "varbinary"
+    0xA7 -> "varchar"
+    0xAD -> "binary"
+    0xAF -> "char"
+    0xE7 -> "nvarchar"
+    0xEF -> "nchar"
+    0xF0 -> "a type of its own (UDT)"
+    0xF1 -> "xml"
+    _ -> "nothing"
+  }
+}

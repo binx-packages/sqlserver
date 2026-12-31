@@ -1,0 +1,550 @@
+/*
+  Opening a connection: which server of the address, TCP, TLS, then the login.
+*/
+
+import base64
+import crypto
+import dns
+import fs
+import net
+import shared
+import time
+import tls
+import connection.addresses.{checked, host_name, with_place}
+import connection.browser.{instance_port}
+import connection.connections.{Conn, Live, Server}
+import connection.deadlines.{after, left_until}
+import connection.links.{Link}
+import connection.login.{Proofs, TDS_7_2, TDS_7_4, TDS_8_0, login_message, read_giver, token_message}
+import connection.packets.{FIRST_SIZE, Incoming, LARGEST_SEALED, LOGIN, PRELOGIN, PROOF, SMALLEST, TOKEN, garbled, send_message}
+import connection.prelogin.{agreed, prelogin, read_options}
+import connection.reading.{Look}
+import connection.server_errors.{Message, clean, server_error}
+import connection.settings.{Config}
+import connection.tunnel.{Tunnel, open_tunnel, send_only}
+import connection.writing.{empty}
+import connection.{ntlm, tokens}
+
+// The most bytes of the server's part of a login.
+let MOST_LOGIN = 4_194_304
+
+// How many questions a login may take: Windows' takes one, Kerberos' a few.
+let MOST_QUESTIONS = 10
+
+extend Config {
+  /*
+    A connection to the server of the address; when it can't be reached, or has no such
+    database, to its failover partner.
+  */
+  fn open(self) -> Conn! {
+    let cfg = checked(self)?
+    ways_that_go_together(cfg)?
+
+    // No limit at all isn't for a login: a day.
+    let ms = cfg.connect_timeout > 0 ? cfg.connect_timeout : 86_400_000
+    let deadline = after(ms)
+    if cfg.partner == "" {
+      return attempt(cfg, deadline, 0)
+    }
+
+    let e: Error = match attempt(cfg, after(ms / 2), 0) {
+      ok(c) -> return c
+      err(e) -> e
+    }
+    match e.kind {
+      Unavailable -> {}
+      _ -> {
+        // 4060: it's there, and its copy of the database isn't the one in use.
+        if (e.fields["code"] ?? "") != "4060" {
+          return e
+        }
+      }
+    }
+
+    var other = cfg
+    other.port = 0
+    other.instance = ""
+    other = with_place(other, cfg.partner, ",")?
+    attempt(other, deadline, 0) catch again {
+      return Unavailable("{e.message}; and its failover partner: {again.message}", again.fields)
+    }
+  }
+}
+
+// What an address or a program asked for that can't be together.
+private fn ways_that_go_together(cfg: Config) -> ! {
+  let encrypt = cfg.encrypt.text()
+  let tokens = has(cfg)
+
+  if tokens and (encrypt == "no" or encrypt == "login-only") {
+    return Invalid("sqlserver: a token only travels on a connection that is encrypted whole: whoever reads it could use it")
+  }
+  if cfg.ntlm and encrypt == "login-only" {
+    return Invalid("sqlserver: with encrypt=login-only the Windows account's answer would travel in the open: use encrypt=yes")
+  }
+  if encrypt == "no" and not cfg.clear_password and (cfg.password != "" or cfg.new_password != "") {
+    return Invalid("sqlserver: with encrypt=no the password would travel where others can read it. If the network is yours alone, say so with clear_password=yes")
+  }
+}
+
+private fn has(cfg: Config) -> Bool {
+  match cfg.token {
+    some(_) -> true
+    none -> false
+  }
+}
+
+// One server. `hops`: how many servers sent this login on to the next.
+private fn attempt(cfg: Config, deadline: Int, hops: Int) -> Conn! {
+  var proofs = Proofs()
+  match cfg.token {
+    some(source) -> {
+      proofs.asks = source.asks
+      if not source.asks {
+        let give = source.give
+        proofs.token = give("", "")?
+        if proofs.token == "" {
+          return Unauthorized("sqlserver: the function of `with_token` gave an empty token")
+        }
+      }
+    }
+    none -> {}
+  }
+
+  // Who the certificate must be for: before anything is sent.
+  let name = name_to_check(cfg)?
+  let port = port_of(cfg, deadline)?
+  let tcp = reach(cfg, port, deadline)?
+  let got = enter(cfg, tcp, name, proofs, deadline)?
+
+  match got.route {
+    none -> got.conn
+    some(place) -> {
+      got.conn.link.shut()
+      if not cfg.follow_routing {
+        return Unavailable("sqlserver: the server sends the login on to {place.host}:{place.port}, and follow_routing=no")
+      }
+      if hops > 0 {
+        return Unavailable("sqlserver: a server sent the login on, and the next one did too: not followed twice")
+      }
+      var next = cfg
+      next.host = place.host
+      next.port = place.port
+      attempt(next, deadline, 1)
+    }
+  }
+}
+
+// ================================================================ reaching it
+
+private fn port_of(cfg: Config, deadline: Int) -> Int! {
+  if cfg.port > 0 {
+    return cfg.port
+  }
+  if cfg.instance == "" {
+    return cfg.admin ? 1434 : 1433
+  }
+  instance_port(cfg.host, cfg.instance, cfg.admin, cfg.browser_timeout, deadline)
+}
+
+private fn reach(cfg: Config, port: Int, deadline: Int) -> net.Conn! {
+  if cfg.multi_subnet {
+    let all = addresses_of(cfg) catch _ { [] }
+    if all.len() > 1 {
+      return first_of(cfg.host, all, port, deadline)
+    }
+  }
+  net.connect_within(cfg.host, port, left_until(deadline)) catch e {
+    return Unavailable("sqlserver: {e.message}")
+  }
+}
+
+private fn addresses_of(cfg: Config) -> List[String]! {
+  match cfg.finder {
+    some(f) -> {
+      let find = f.find
+      find(cfg.host)
+    }
+    none -> dns.system_resolver()?.addresses(cfg.host)
+  }
+}
+
+// The most addresses of one name that are tried.
+let MOST_ADDRESSES = 64
+
+// All the addresses at once: the first that answers. The others are closed.
+private fn first_of(host: String, all: List[String], port: Int, deadline: Int) -> net.Conn! {
+  let count = all.len() < MOST_ADDRESSES ? all.len() : MOST_ADDRESSES
+  let box: Channel[net.Conn!] = channel(count)
+  for a in all.slice(0, count) {
+    spawn try_one(a, port, left_until(deadline), box)
+  }
+
+  var why = ""
+  for i in 0..count {
+    let got: net.Conn! = box.receive() ?? Unavailable("no answer")
+    match got {
+      ok(c) -> {
+        let _mine = c.keep()
+        spawn close_rest(box, count - i - 1)
+        return c
+      }
+      err(e) -> why = e.message
+    }
+  }
+  Unavailable("sqlserver: none of the {count} addresses of {host} answers: {why}")
+}
+
+private fn try_one(address: String, port: Int, ms: Int, box: Channel[net.Conn!]) {
+  box.send(net.connect_within(address, port, ms))
+}
+
+private fn close_rest(box: Channel[net.Conn!], left: Int) {
+  for _ in 0..left {
+    let got: net.Conn! = box.receive() ?? Unavailable("no answer")
+    match got {
+      ok(c) -> c.close()
+      err(_) -> {}
+    }
+  }
+}
+
+// ================================================================ TLS
+
+/*
+  The name that the certificate must have: the host's, or hostNameInCertificate.
+  "*.database.windows.net" there means "the host's own name, which has to end so".
+*/
+private fn name_to_check(cfg: Config) -> String! {
+  let name = cfg.certificate_name
+  if name == "" {
+    return cfg.host
+  }
+  if name.starts_with("*.") {
+    let end = name.slice(1, name.len()).lower()
+    if not cfg.host.lower().ends_with(end) {
+      return Unavailable("sqlserver: hostNameInCertificate is {name}, and the host is {cfg.host}")
+    }
+    return cfg.host
+  }
+  host_name(name)
+}
+
+private fn secured(cfg: Config, tcp: net.Conn, name: String, deadline: Int) -> tls.Conn! {
+  let client = tls.Client(authorities(cfg), "", "", ["tds/8.0"])
+  tls.upgrade_using(tcp, name, client, deadline) catch e {
+    return no_tls(e)
+  }
+}
+
+private fn authorities(cfg: Config) -> String {
+  cfg.exact != "" ? cfg.exact : cfg.ca
+}
+
+private fn no_tls(e: Error) -> Error {
+  Unavailable("sqlserver: {e.message}")
+}
+
+// The certificate that the address says, and no other.
+private fn the_one(cfg: Config, c: tls.Conn) -> ! {
+  var wanted = cfg.fingerprint.replace(":", "").replace(" ", "").lower()
+  if cfg.exact != "" {
+    let pem = fs.read(cfg.exact) catch e {
+      return Invalid("sqlserver: the certificate in server_certificate can't be read: {e.message}")
+    }
+    let from = pem.find("-----BEGIN CERTIFICATE-----") ?? pem.len()
+    let to = pem.find("-----END CERTIFICATE-----") ?? 0
+    let body = from + 27 < to ? pem.slice(from + 27, to) : ""
+    let der = base64.decode(body.replace("\n", "").replace("\r", "")) ?? empty()
+    wanted = crypto.sha256(der).hex()
+  }
+  if wanted == "" {
+    return
+  }
+
+  let shown = match c.peer_certificate() {
+    some(cert) -> cert.fingerprint.replace(":", "").lower()
+    // can't happen: the handshake ended, and it needs one
+    none -> ""
+  }
+  if shown != wanted {
+    return Unavailable("sqlserver: the server's certificate is good, and isn't the one that the address says")
+  }
+}
+
+// ================================================================ the conversation
+
+// Where a server sends the login on to.
+type Route {
+  host: String
+  port: Int
+}
+
+type Entered {
+  conn: Conn
+  route: Route?
+}
+
+private fn enter(cfg: Config, tcp: net.Conn, name: String, proofs: Proofs, deadline: Int) -> Entered! {
+  var link = links.Plain(tcp)
+  let strict = cfg.encrypt.text() == "strict"
+  if strict {
+    let c = secured(cfg, tcp, name, deadline)?
+    link = links.Secure(c)
+    the_one(cfg, c) catch e {
+      link.shut()
+      return e
+    }
+  }
+  talk(cfg, tcp, name, link, proofs, deadline) catch e {
+    // Everything that fails from here on ends the connection.
+    link.shut()
+    tcp.close()
+    return e
+  }
+}
+
+private fn talk(cfg: Config, tcp: net.Conn, name: String, start: Link, given: Proofs, deadline: Int) -> Entered! {
+  var link = start
+  var proofs = given
+  let asks_token = has(cfg)
+
+  send_message(link, PRELOGIN, prelogin(cfg.encrypt, cfg.instance, asks_token), FIRST_SIZE, false, deadline)?
+  var first = Incoming(link, deadline, MOST_LOGIN)
+  first.gather(MOST_LOGIN)?
+  if first.raw.len() > 0 {
+    // Something in the open, before TLS: somebody on the way could have put it there.
+    return garbled("something came after its first message")
+  }
+  let options = read_options(first.data)?
+  let how = agreed(cfg.encrypt, options)?
+  for o in options {
+    if o.id == 6 and o.data.len() == 1 {
+      proofs.echo = o.data.byte(0) != 0
+    }
+  }
+
+  // TLS, inside SQL Server's packets.
+  var tunnel: Tunnel? = none
+  match how {
+    Yes, LoginOnly -> {
+      let client = tls.Client(authorities(cfg), "", "", [])
+      let t = open_tunnel(tcp, name, client, deadline) catch e {
+        return no_tls(e)
+      }
+      link = links.Secure(t.c)
+      the_one(cfg, t.c) catch e {
+        link.shut()
+        return e
+      }
+      match how {
+        LoginOnly -> tunnel = t
+        _ -> {}
+      }
+    }
+    _ -> {}
+  }
+
+  // The login.
+  if cfg.ntlm {
+    proofs.windows = true
+    proofs.first = ntlm.negotiate()
+  }
+  match cfg.login {
+    some(own) -> {
+      let answer = own.answer
+      proofs.windows = true
+      proofs.first = answer(empty()) catch e {
+        link.shut()
+        return e
+      }
+    }
+    none -> {}
+  }
+  let most = link.encrypted() and cfg.packet_size > LARGEST_SEALED ? LARGEST_SEALED : cfg.packet_size
+  let body = login_message(cfg, most, how.text() == "strict", proofs)
+
+  match tunnel {
+    none -> {
+      send_message(link, LOGIN, body, FIRST_SIZE, false, deadline) catch e {
+        link.shut()
+        return e
+      }
+    }
+    some(t) -> {
+      if t.c.version() == "TLSv1.3" {
+        // Its handshake goes on after its end, and couldn't be told from what comes.
+        link.shut()
+        return Unavailable("sqlserver: encrypt=login-only needs TLS 1.2, and the server took TLS 1.3: use encrypt=yes")
+      }
+      if body.len() + 8 > FIRST_SIZE {
+        link.shut()
+        return Invalid("sqlserver: with encrypt=login-only the login must fit in 4096 bytes: shorten the application's name and the others")
+      }
+      send_only(t, packets.packet(LOGIN, packets.LAST, 1, body), deadline)?
+      link = links.Plain(tcp)
+    }
+  }
+
+  logged_in(cfg, link, proofs, most, deadline) catch e {
+    link.shut()
+    return e
+  }
+}
+
+// What the server answers to the login, and its questions.
+private fn logged_in(cfg: Config, link: Link, proofs: Proofs, most: Int, deadline: Int) -> Entered! {
+  var secrets = [cfg.password, cfg.new_password, proofs.token]
+  var wire = Incoming(link, deadline, MOST_LOGIN)
+  var server = Server("", "", cfg.database, "\0\0\0\0\0".to_bytes(), FIRST_SIZE, "")
+  var route: Route? = none
+  var errors: List[Message] = []
+  var welcome = false
+  var token_taken = false
+  var questions = 0
+
+  while true {
+    wire.gather(1)?
+    if wire.left() == 0 {
+      break
+    }
+    match wire.token(secrets)? {
+      Wrong(m) -> errors.push(m)
+      Said(m) -> cfg.said(m)
+
+      Welcome(version, program, number) -> {
+        let right = cfg.encrypt.text() == "strict" ? version == TDS_8_0 or version == TDS_7_4 : version >= TDS_7_2 and version <= TDS_7_4
+        if not right {
+          return garbled("a version of the protocol that wasn't asked for")
+        }
+        welcome = true
+        server.program = program
+        server.version = number
+      }
+
+      Change(kind, data) -> {
+        var look = Look(data)
+        match kind {
+          1 -> {
+            let name = look.short_text()
+            server.database = clean(name, secrets)
+          }
+          4 -> {
+            let digits = look.short_text()
+            let size = digits.to_int() ?? 0
+            if size < SMALLEST or size > most and size > FIRST_SIZE {
+              return garbled("a size of packets that wasn't asked for")
+            }
+            server.packet_size = size
+          }
+          7 -> {
+            let size = look.byte()
+            let collation = look.bytes(5)
+            if size == 5 and not look.short {
+              server.collation = collation
+            }
+          }
+          13 -> {
+            let name = look.short_text()
+            server.partner = clean(name, secrets)
+          }
+          20 -> route = route_of(data)?
+          _ -> {}
+        }
+      }
+
+      Features(list) -> {
+        for f in list {
+          // 2: the token.
+          token_taken = token_taken or f.id == 2
+        }
+      }
+
+      Proof(data) -> {
+        // The Windows login's next message.
+        questions += 1
+        if not proofs.windows or questions > MOST_QUESTIONS {
+          return garbled("a question that has no place here")
+        }
+        let reply = match cfg.login {
+          some(own) -> {
+            let answer = own.answer
+            answer(data)?
+          }
+          none -> ntlm.authenticate(data, cfg.user, cfg.password, cfg.workstation)?
+        }
+        wire.finish()?
+        send_message(link, PROOF, reply, FIRST_SIZE, false, deadline)?
+        wire.next_message()
+      }
+
+      TokenWanted(data) -> {
+        questions += 1
+        if not proofs.asks or questions > 1 {
+          return garbled("a question that has no place here")
+        }
+        let giver = read_giver(data)?
+        let token = match cfg.token {
+          some(source) -> {
+            let give = source.give
+            give(giver.who, giver.what)?
+          }
+          // can't happen: `proofs.asks` says there is one
+          none -> ""
+        }
+        if token == "" {
+          return Unauthorized("sqlserver: the function of `with_token_for` gave an empty token")
+        }
+        secrets.push(token)
+        wire.finish()?
+        send_message(link, TOKEN, token_message(token), FIRST_SIZE, false, deadline)?
+        wire.next_message()
+      }
+
+      Done(_, _, _), Other, Returned(_) -> {}
+      _ -> return garbled("rows in the answer to a login")
+    }
+  }
+
+  if errors.len() > 0 {
+    return server_error(errors)
+  }
+  if not welcome {
+    return garbled("an answer to the login that says neither yes nor no")
+  }
+  if (proofs.asks or proofs.token != "") and not token_taken {
+    return garbled("it let the login in and doesn't say that it read the token")
+  }
+
+  // The new password is the password from now on, for a pool's next connections.
+  var known = cfg
+  if cfg.new_password != "" {
+    known.password = cfg.new_password
+    known.new_password = ""
+  }
+  let live = Live(shared.number(0), shared.number(0), shared.number(0), time.now_ms())
+  let conn = Conn(link, known, server, live, secrets)
+  match route {
+    some(_) -> {}
+    none -> conn.begin_session()?
+  }
+  Entered(conn, route)
+}
+
+// Where the server sends the login on to: TCP, a port, and a name.
+private fn route_of(data: Bytes) -> Route! {
+  var look = Look(data)
+  let _ = look.int16()
+  let protocol = look.byte()
+  let port = look.int16()
+  let name = look.long_text()
+  if look.short or protocol != 0 or port == 0 {
+    return garbled("where it sends the login on to")
+  }
+  // The name may come with its instance, which the port already says.
+  let slash = name.find("\\") ?? name.len()
+  let host = host_name(name.slice(0, slash)) catch _ {
+    return garbled("the name of the server that it sends the login on to")
+  }
+  Route(host, port)
+}

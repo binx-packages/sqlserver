@@ -1,0 +1,36 @@
+/*
+  Rows one by one as they come, for a result that doesn't fit in memory.
+*/
+
+import connection.connections.{Conn}
+import queries.answers.{Taker}
+import rows.rows.{Row, rows_of}
+import rows.values.{Value, values_of}
+
+extend Conn {
+  /*
+    Runs a query and gives each row to `work` as it comes, in place of keeping them all:
+
+      db.each("select id, city from orders", [], fn(row) {
+        print(row.string("city") ?? "?")
+      })?
+
+    When `work` fails, the server is told to stop, and that failure is given back. The
+    time limit is for each wait, and not for the whole; `max_answer` doesn't count. The
+    connection is busy meanwhile: other questions go to another one.
+  */
+  @sql(sql)
+  fn each(self, sql: String, values: List[String?], work: fn(Row) -> !) -> ! {
+    self.each_with(sql, values_of(values), work)?
+  }
+
+  @sql(sql)
+  fn each_with(self, sql: String, values: List[Value], work: fn(Row) -> !) -> ! {
+    let taker = Taker(fn(block) {
+      for row in rows_of([block]) {
+        work(row)?
+      }
+    })
+    let _ = self.with_one(fn(c) => c.ran_here(sql, values, taker))?
+  }
+}

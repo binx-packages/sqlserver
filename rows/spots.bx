@@ -1,0 +1,196 @@
+/*
+  Where each value is in the rows that arrived.
+*/
+
+import rows.columns.{Columns}
+
+// Why `Rows.read` stopped: it needs more bytes, something else than a row comes
+// next, or a row's lengths don't add up.
+let MORE = 0
+let OVER = 1
+let BROKEN = 2
+
+// Where each value of the rows in a piece starts (after its length); -1 for NULL.
+type Rows {
+  at: List[Int] = []
+
+  // After the last whole row read.
+  next: Int = 0
+  stop: Int = 0
+
+  // Reads the rows that follow each other from `from` on.
+  var fn read(self, buf: Bytes, from: Int, cols: Columns) {
+    var at = from
+    self.next = from
+    self.stop = MORE
+
+    while at < buf.len() {
+      let token = buf.byte(at)
+      if token != 0xD1 and token != 0xD2 {
+        self.stop = OVER
+        break
+      }
+
+      let before = self.at.len()
+      at = self.row(buf, at + 1, cols, token == 0xD2)
+      if at < 0 {
+        // Half a row: the rest of it is still to come.
+        self.at.truncate(before)
+        break
+      }
+      self.next = at
+    }
+  }
+
+  /*
+    One row from `start` on. Gives where it ends; -1 when it isn't all there, or
+    when it's wrong (`stop` says which). `short`: a row that begins with a bit for
+    each column, set when it's NULL.
+  */
+  var fn row(self, buf: Bytes, start: Int, cols: Columns, short: Bool) -> Int {
+    let end = buf.len()
+    var at = short ? start + (cols.count + 7) / 8 : start
+    if at > end {
+      return -1
+    }
+
+    for i in 0..cols.count {
+      if short and buf.byte(start + i / 8) & (1 << (i % 8)) != 0 {
+        self.at.push(-1)
+        continue
+      }
+
+      match cols.shape(i) {
+        0 -> {
+          let size = cols.size(i)
+          self.at.push(size == 0 ? -1 : at)
+          at += size
+        }
+
+        1 -> {
+          if at >= end {
+            return -1
+          }
+          let n = buf.byte(at)
+          let size = cols.size(i)
+          if n != 0 and size != 0 and n != size or n > 17 {
+            self.stop = BROKEN
+            return -1
+          }
+          at += 1
+          self.at.push(n == 0 ? -1 : at)
+          at += n
+        }
+
+        2 -> {
+          if end - at < 2 {
+            return -1
+          }
+          let n = buf.uint16_le(at)
+          at += 2
+          if n == 65535 {
+            self.at.push(-1)
+          } else {
+            self.at.push(at)
+            at += n
+          }
+        }
+
+        3 -> {
+          if end - at < 8 {
+            return -1
+          }
+          let whole = buf.int64_le(at)
+          at += 8
+          if whole == -1 {
+            self.at.push(-1)
+          } else {
+            self.at.push(at)
+            at = after_pieces(buf, at)
+            if at < 0 {
+              return -1
+            }
+          }
+        }
+
+        4 -> {
+          if end - at < 4 {
+            return -1
+          }
+          let n = buf.uint32_le(at)
+          at += 4
+          // A type, how many properties it has, and them.
+          if n == 1 or n > 0 and at + 2 <= end and buf.byte(at + 1) + 2 > n {
+            self.stop = BROKEN
+            return -1
+          }
+          self.at.push(n == 0 ? -1 : at)
+          at += n
+        }
+
+        _ -> {
+          if at >= end {
+            return -1
+          }
+          let pointer = buf.byte(at)
+          at += 1
+          if pointer == 0 {
+            self.at.push(-1)
+          } else {
+            at += pointer + 12
+            if at > end {
+              return -1
+            }
+            self.at.push(at)
+            at += buf.uint32_le(at - 4)
+          }
+        }
+      }
+
+      if at > end {
+        return -1
+      }
+    }
+
+    at
+  }
+}
+
+// Where the pieces that begin at `from` end; -1 when they aren't all there.
+private fn after_pieces(buf: Bytes, from: Int) -> Int {
+  var at = from
+  while true {
+    if buf.len() - at < 4 {
+      return -1
+    }
+    let n = buf.uint32_le(at)
+    at += 4
+    if n == 0 {
+      return at
+    }
+    at += n
+    if at > buf.len() {
+      return -1
+    }
+  }
+}
+
+// The pieces of a value, joined.
+fn joined(buf: Bytes, from: Int) -> Bytes {
+  let first = buf.uint32_le(from)
+  var at = from + 4 + first
+  // One piece, most often.
+  if first == 0 or buf.uint32_le(at) == 0 {
+    return buf.slice(from + 4, at)
+  }
+
+  var out = buf.slice(from + 4, at).to_list()
+  while true {
+    let n = buf.uint32_le(at)
+    if n == 0 {
+      return out.to_bytes()
+    }
+    out.append(buf.slice(at + 4, at + 4 + n))
+    at += 4 + n
+  }
+}

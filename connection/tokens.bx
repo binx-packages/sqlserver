@@ -1,0 +1,237 @@
+/*
+  An answer, taken apart: each piece begins with a byte that says what it is.
+*/
+
+import connection.packets.{Incoming, garbled}
+import connection.reading.{Look}
+import connection.server_errors.{Message, clean}
+import rows.columns.{Column, columns_of}
+import rows.kinds
+import rows.spots.{BROKEN, Rows}
+
+enum Token {
+  // Rows are next: they're read where they are.
+  RowsNext
+  Header(list: List[Column])
+  Done(state: Int, command: Int, count: Int)
+  Wrong(m: Message)
+  Said(m: Message)
+  Change(kind: Int, data: Bytes)
+  Returned(status: Int)
+  Output(o: Outgoing)
+  Welcome(version: Int, program: String, number: String)
+  Features(list: List[Feature])
+  Proof(data: Bytes)
+  TokenWanted(data: Bytes)
+
+  // Something that changes nothing here.
+  Other
+}
+
+// What the server agreed to of what the login asked for.
+type Feature {
+  id: Int
+  data: Bytes
+}
+
+// A procedure's output parameter: its name and type, and where its value is in `data`
+// (-1 for NULL).
+type Outgoing {
+  column: Column
+  data: Bytes
+  spot: Int
+}
+
+// The bits of a DONE's state.
+let DONE_MORE = 1
+let DONE_COUNT = 0x10
+let DONE_STOPPED = 0x20
+
+// The most bytes of the server's part of a login, and of its state.
+let MOST_BYTES = 1_048_576
+
+extend Incoming {
+  // The next token of the answer. `secrets` never come out of what the server says.
+  var fn token(self, secrets: List[String]) -> Token! {
+    self.need(1)?
+    let code = self.data.byte(self.at)
+    match code {
+      0xD1, 0xD2 -> return RowsNext
+
+      0xFD, 0xFE, 0xFF -> {
+        let done = self.done()?
+        return done
+      }
+      0x81 -> {
+        let list = self.header()?
+        return Header(list)
+      }
+      0xAC -> {
+        let one = self.output()?
+        return Output(one)
+      }
+      0xAE -> {
+        let list = self.features()?
+        return Features(list)
+      }
+
+      0x79 -> {
+        self.need(5)?
+        self.at += 5
+        return Returned(self.data.int32_le(self.at - 4))
+      }
+
+      // Those that say their length: in two bytes, or in four.
+      0xAA, 0xAB, 0xAD, 0xED, 0xE3, 0xA9, 0xA4, 0xA5, 0xEE, 0xE4 -> {}
+      _ -> return garbled("a piece of an answer that doesn't exist (0x{hex2(code)})")
+    }
+
+    let b = self.piece(code == 0xEE or code == 0xE4 ? 4 : 2)?
+    match code {
+      0xAA -> Wrong(message(b, secrets)?)
+      0xAB -> Said(message(b, secrets)?)
+      0xAD -> welcome(b)?
+      0xED -> Proof(b)
+      0xEE -> TokenWanted(b)
+      0xE3 -> b.len() == 0 ? Other : Change(b.byte(0), b.slice(1, b.len()))
+      // The order of the rows, the tables they're from, and the session's state.
+      _ -> Other
+    }
+  }
+
+  private var fn done(self) -> Token! {
+    self.need(13)?
+    let b = self.data
+    let at = self.at
+    self.at += 13
+    let state = b.uint16_le(at + 1)
+    let count = b.int64_le(at + 5)
+    Done(state, b.uint16_le(at + 3), state & DONE_COUNT != 0 and count > 0 ? count : 0)
+  }
+
+  // What follows a length of two or four bytes.
+  private var fn piece(self, wide: Int) -> Bytes! {
+    self.need(1 + wide)?
+    let size = wide == 2 ? self.data.uint16_le(self.at + 1) : self.data.uint32_le(self.at + 1)
+    if size > MOST_BYTES {
+      return garbled("a piece that is too long")
+    }
+    self.need(1 + wide + size)?
+    self.at += 1 + wide + size
+    self.data.slice(self.at - size, self.at)
+  }
+
+  // Some don't say their length: they're read again when more of them is there.
+  var fn more(self) -> ! {
+    if self.ended {
+      return garbled("an answer ended in the middle of something")
+    }
+    let left = self.left()
+    self.gather(left < 65536 ? left + 1 : 2 * left)?
+  }
+
+  private var fn header(self) -> List[Column]! {
+    while true {
+      var look = self.look()
+      look.skip(1)
+      let found = look.columns()
+      if not look.short {
+        self.at = look.at
+        match found {
+          some(list) -> return list
+          none -> return garbled("a column of a type that can't be")
+        }
+      }
+      self.more()?
+    }
+  }
+
+  private var fn features(self) -> List[Feature]! {
+    while true {
+      var look = self.look()
+      look.skip(1)
+      var out: List[Feature] = []
+      while not look.short {
+        let id = look.byte()
+        if id == 255 {
+          self.at = look.at
+          return out
+        }
+        let size = look.int32()
+        if size > MOST_BYTES {
+          return garbled("a feature that is too long")
+        }
+        let data = look.bytes(size)
+        out.push(Feature(id, data))
+      }
+      self.more()?
+    }
+  }
+
+  // An output parameter: its place, name and state, then a column's description, and
+  // the value as a row of that one column.
+  private var fn output(self) -> Outgoing! {
+    while true {
+      var look = self.look()
+      look.skip(3)
+      let name = look.short_text()
+      look.skip(5)
+      let flags = look.int16()
+      let found = look.kind()
+
+      if not look.short {
+        match found {
+          none -> return garbled("an output of a type that can't be")
+          some(kind) -> {
+            let column = Column(name.starts_with("@") ? name.slice(1, name.len()) : name, kind, flags)
+            var one = Rows()
+            let end = one.row(self.data, look.at, columns_of([column]), false)
+            if one.stop == BROKEN {
+              return garbled("an output's length")
+            }
+            if end >= 0 {
+              let data = self.data.slice(look.at, end)
+              self.at = end
+              return Outgoing(column, data, one.at[0] < 0 ? -1 : one.at[0] - look.at)
+            }
+          }
+        }
+      }
+      self.more()?
+    }
+  }
+}
+
+private fn hex2(n: Int) -> String {
+  "0123456789abcdef".slice(n / 16, n / 16 + 1) + "0123456789abcdef".slice(n % 16, n % 16 + 1)
+}
+
+private fn message(data: Bytes, secrets: List[String]) -> Message! {
+  var look = Look(data)
+  let number = look.int32()
+  let state = look.byte()
+  let class = look.byte()
+  let text = look.long_text()
+  let server = look.short_text()
+  let procedure = look.short_text()
+  let line = look.int32()
+  if look.short {
+    return garbled("a message that is cut")
+  }
+  Message(number, state, class, clean(text, secrets), clean(server, secrets), clean(procedure, secrets), line)
+}
+
+private fn welcome(data: Bytes) -> Token! {
+  var look = Look(data)
+  look.skip(1)
+  let high = look.int16_be()
+  let low = look.int16_be()
+  let program = look.short_text()
+  let major = look.byte()
+  let minor = look.byte()
+  let build = look.int16_be()
+  if look.short {
+    return garbled("a welcome that is cut")
+  }
+  Welcome((high << 16) | low, clean(program, []), "{major}.{minor}.{build}")
+}

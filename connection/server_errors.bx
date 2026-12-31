@@ -1,0 +1,164 @@
+/*
+  What the server says: errors and messages, with a number, and the failure each is.
+*/
+
+import base64
+import url
+import connection.writing.{utf16}
+
+// Something the server said: PRINT, a warning (class below 11), or an error.
+type Message {
+  number: Int
+  state: Int
+
+  // How bad it is: up to 10 is only news, 11 to 16 a mistake in the SQL or in the data,
+  // from 20 on the connection ends.
+  class: Int
+  text: String
+  server: String
+  procedure: String
+  line: Int
+}
+
+// The most letters of a message that are kept.
+let LONGEST_TEXT = 4000
+
+/*
+  An error of the server as a BinX failure. e.fields has "code" (the number), "state",
+  "class", "line", "procedure", "server", "message", and "others" when it said more:
+
+    Conflict        a duplicate (2627, 2601), a foreign key or a check (547), a
+                    deadlock (1205) or a snapshot's conflict (3960): run it again
+    Invalid         bad data: too long, NULL where there must be a value, out of range
+    Unauthorized    a wrong user or password (18456)
+    Forbidden       no permission (229, 230, 916...)
+    NotFound        no such table, column, procedure or database (208, 207, 2812, 4060)
+    Unavailable     the server is busy, moving or shutting down: try again
+    Failed          anything else (102 is a syntax error)
+*/
+fn server_error(said: List[Message]) -> Error {
+  let m = said[0]
+  var others: List[String] = []
+  for o in said.slice(1, said.len()) {
+    others.push("{o.text} [{o.number}]")
+  }
+
+  let text = "sqlserver: {m.text} [{m.number}]"
+  var fields: Map[String, String] = {
+    "code": "{m.number}",
+    "state": "{m.state}",
+    "class": "{m.class}",
+    "line": "{m.line}",
+    "procedure": m.procedure,
+    "server": m.server,
+    "message": m.text,
+  }
+  if others.len() > 0 {
+    fields["others"] = others.join("\n")
+  }
+  if m.class >= 20 {
+    fields["broken"] = "yes"
+  }
+
+  match m.number {
+    // Conflict: 1205 is a deadlock, 1222 a lock's time limit, 41... are of tables in
+    // memory.
+    2627, 2601, 547, 1205, 1222, 3960, 41302, 41305, 41325 -> Conflict(text, fields)
+    18456, 18452, 18470, 18486, 18487, 18488 -> Unauthorized(text, fields)
+    229, 230, 262, 297, 300, 916, 15247, 40615 -> Forbidden(text, fields)
+    208, 207, 2812, 3701, 911, 4060, 4902 -> NotFound(text, fields)
+    515, 8152, 2628, 245, 220, 8115, 241, 242, 8114, 8134, 8169 -> Invalid(text, fields)
+    // Azure SQL while it moves or has too much to do, a server going down or starting,
+    // an availability group's copy, no memory left.
+    40197, 40501, 40613, 49918, 49919, 49920, 10928, 10929, 233, 17142, 17187, 3906, 976, 978, 983, 701, 8645 -> Unavailable(text, fields)
+    _ -> m.class >= 20 ? Unavailable(text, fields) : Failed(text, fields)
+  }
+}
+
+// ================================================================ what isn't shown
+
+/*
+  A text from the server, for a message or a log: without what could change a line of a
+  log or the order of its letters, without the secrets, and not too long.
+*/
+fn clean(text: String, secrets: List[String]) -> String {
+  let plain = hide(without_controls(text), secrets)
+  plain.len() > LONGEST_TEXT ? (plain.slice(0, LONGEST_TEXT).to_bytes().to_string_lossy() + "...") : plain
+}
+
+private fn without_controls(text: String) -> String {
+  let b = text.to_bytes()
+  var out: List[Byte] = []
+  var at = 0
+  while at < b.len() {
+    let c = b.byte(at)
+    let next = at + 1 < b.len() ? b.byte(at + 1) : 0
+    let third = at + 2 < b.len() ? b.byte(at + 2) : 0
+
+    if c < 32 or c == 127 {
+      out.push(32)
+      at += 1
+    } else if c == 0xC2 and next < 0xA0 {
+      out.push(32)
+      at += 2
+    } else if c == 0xE2 and (next == 0x80 and third >= 0xA8 and third <= 0xAE or next == 0x81 and third >= 0xA6 and third <= 0xA9) {
+      // New lines of Unicode's, and the marks that turn text around.
+      out.push(32)
+      at += 3
+    } else {
+      out.push(c)
+      at += 1
+    }
+  }
+  out.to_bytes().to_string_lossy()
+}
+
+/*
+  `text` with [hidden] where a secret is: as it was sent, in capitals or not, and the
+  ways a server or a proxy may write it (hexadecimal, base64, with % signs).
+*/
+fn hide(text: String, secrets: List[String]) -> String {
+  var out = text
+  for s in secrets {
+    if s != "" {
+      let b = s.to_bytes()
+      let wide = utf16(s)
+      for form in [s, url.encode(s), b.hex(), wide.hex(), base64.encode(b), base64.encode(wide)] {
+        out = without(out, form)
+      }
+    }
+  }
+  out
+}
+
+private fn without(text: String, word: String) -> String {
+  let small = small_letters(text)
+  let looked = small_letters(word)
+  match small.find(looked) {
+    none -> return text
+    some(_) -> {}
+  }
+
+  var out = ""
+  var at = 0
+  while true {
+    match small.find(looked, at) {
+      none -> return out + text.slice(at, text.len())
+      some(found) -> {
+        out = out + text.slice(at, found) + "[hidden]"
+        at = found + looked.len()
+      }
+    }
+  }
+}
+
+// Capitals made small, and nothing else: every letter stays in its place.
+private fn small_letters(s: String) -> String {
+  var out = s.to_bytes().to_list()
+  for i in 0..out.len() {
+    if out[i] >= 65 and out[i] <= 90 {
+      out[i] = out[i] + 32
+    }
+  }
+  out.to_bytes().to_string_lossy()
+}

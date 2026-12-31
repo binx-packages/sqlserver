@@ -1,0 +1,90 @@
+/*
+  Dates and times: SQL Server counts days from the year 1, or from 1900, and parts of
+  a second that depend on the column.
+*/
+
+import time
+
+// Days from the first day of the year 1 to 1900 and to 1970, and the last day
+// that there is: 31 December 9999.
+let TO_1900 = 693_595
+let TO_1970 = 719_162
+let LAST_DAY = 3_652_058
+
+// A day's nanoseconds.
+let DAY = 86_400_000_000_000
+
+// A day as a year, a month and a day.
+type Date {
+  year: Int
+  month: Int
+  day: Int
+}
+
+// `days` from the first day of the year 1.
+fn date_of(days: Int) -> Date {
+  // Counted from 1 March of the year 0, so that a leap day is a year's last.
+  let z = days + 306
+  let era = z / 146_097
+  let in_era = z % 146_097
+  let year = (in_era - in_era / 1460 + in_era / 36_524 - in_era / 146_096) / 365
+  let in_year = in_era - (365 * year + year / 4 - year / 100)
+  let m = (5 * in_year + 2) / 153
+  let month = m < 10 ? m + 3 : m - 9
+  Date(year + era * 400 + (month <= 2 ? 1 : 0), month, in_year - (153 * m + 2) / 5 + 1)
+}
+
+// A day before the year 1 or after 9999, which only a broken server sends.
+fn date_text(days: Int) -> String {
+  if days < 0 or days > LAST_DAY {
+    return "0000-00-00"
+  }
+  let d = date_of(days)
+  "{pad(d.year, 4)}-{pad(d.month, 2)}-{pad(d.day, 2)}"
+}
+
+// A time of day in nanoseconds, with `digits` after the second.
+fn clock_text(ns: Int, digits: Int) -> String {
+  let seconds = ns / 1_000_000_000
+  let whole = "{pad(seconds / 3600, 2)}:{pad(seconds / 60 % 60, 2)}:{pad(seconds % 60, 2)}"
+  digits == 0 ? whole : "{whole}.{pad(ns % 1_000_000_000, 9).slice(0, digits)}"
+}
+
+// A moment as a time.Time; none for one that BinX can't hold (before 1677 or
+// after 2262).
+fn moment_of(days: Int, ns: Int) -> time.Time? {
+  let from_1970 = days - TO_1970
+  if from_1970 < -106_751 or from_1970 > 106_750 {
+    return none
+  }
+  time.utc_moment(from_1970 * DAY + ns)
+}
+
+fn pad(n: Int, digits: Int) -> String {
+  "{n}".pad_left(digits, "0")
+}
+
+// ================================================================ writing
+
+// A moment as a day from the year 1, and the nanoseconds of that day.
+type Moment {
+  days: Int
+  ns: Int
+}
+
+// How the clocks of `t`'s own place read.
+fn local(t: time.Time) -> Moment {
+  let ns = (t.hour() * 3600 + t.minute() * 60 + t.second()) * 1_000_000_000 + t.nanosecond()
+  let start = time.floor_div(t.unix() + offset_of(t), 86_400)
+  Moment(start + TO_1970, ns)
+}
+
+fn utc(t: time.Time) -> Moment {
+  local(t.utc())
+}
+
+// How far the clocks of `t`'s place are from UTC, in seconds.
+fn offset_of(t: time.Time) -> Int {
+  // The same clock, read as if it were in UTC.
+  time.civil_secs(t.year(), t.month(), t.day(), t.hour(), t.minute(), t.second()) - t.unix()
+}

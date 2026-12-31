@@ -1,0 +1,592 @@
+/*
+  Statements, their values and their answers, against the pretend server.
+*/
+
+import shared
+import sqlserver
+import time
+import connection.writing.{octets}
+import rows.values
+import tests.pretend.{Rules, start}
+
+// The same, of what gives nothing.
+private fn whyless(got: !) -> String {
+  match got {
+    ok -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+private fn why[T](got: T!) -> String {
+  match got {
+    ok(_) -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+fn test_values_go_and_come_back() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let city = "Montréal, Québec 雪 🍁 ' ; drop table orders --"
+  let n = 42
+  let row = db.one("select {city} as city, {n} as n")?
+  assert_eq(row.string("city") ?? "", city)
+  assert_eq(row.int("n") ?? 0, 42)
+  assert_eq(p.ear.last("types "), "@p1 nvarchar(4000),@p2 bigint")
+  assert_eq(p.ear.last("sql "), "select @p1 as city, @p2 as n")
+  assert_eq(p.ear.times("wrong"), 0)
+  assert(db.encrypted())
+  assert_eq(db.server_version(), "16.0.4135")
+  assert_eq(db.partner(), "")
+  db.close()
+  p.stop()
+}
+
+type Order {
+  id: Int
+  city: String
+  price: Decimal
+  at: time.Time
+}
+
+fn test_rows_fill_a_type() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let orders: List[Order] = db.query("numbers 5000")?
+  assert_eq(orders.len(), 5000)
+  assert_eq(orders[1].id, 1)
+  assert_eq(orders[1].city, "Québec")
+  assert_eq("{orders[1].price}", "20.00")
+  let last: Order = db.one("numbers 1")?
+  assert_eq(last.city, "Montréal")
+  db.close()
+  p.stop()
+}
+
+fn test_every_type_that_comes() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let row = db.one("types")?
+  for t in [
+    ["tiny", "255", "tinyint"],
+    ["small", "-2", "smallint"],
+    ["number", "-5", "int"],
+    ["big", "9223372036854775807", "bigint"],
+    ["fixed", "42", "int"],
+    ["yes", "1", "bit"],
+    ["real", "1.5", "real"],
+    ["float", "-2.25", "float"],
+    ["decimal", "-1234567890123456789.0123456789", "decimal"],
+    ["money", "-922337203685477.5808", "money"],
+    ["price", "1234.5678", "money"],
+    ["small_money", "-1.5000", "smallmoney"],
+    ["date", "2026-12-31", "date"],
+    ["time", "23:59:58.1234567", "time"],
+    ["datetime2", "2026-12-31 23:59:58.123", "datetime2"],
+    ["offset", "2026-12-31 20:00:00.5000000 -05:00", "datetimeoffset"],
+    ["datetime", "2026-12-31 23:59:59.997", "datetime"],
+    ["small_datetime", "2026-12-31 13:45:00", "smalldatetime"],
+    ["guid", "6f9619ff-8b86-d011-b42d-00c04fc964ff", "uniqueidentifier"],
+    ["varchar", "café", "varchar"],
+    ["japanese", "日本", "varchar"],
+    ["char", "ab  ", "char"],
+    ["nchar", "aé", "nchar"],
+    ["long", "abé", "nvarchar"],
+    ["xml", "<a/>", "xml"],
+    ["variant", "7", "sql_variant"],
+    ["text", "café", "text"],
+    ["ntext", "aé", "ntext"],
+  ] {
+    assert_eq(row.string(t[0]) ?? "NULL", t[1])
+    assert_eq(row.type_of(t[0]), t[2])
+  }
+
+  assert_eq((row.bytes("binary") ?? octets([])).hex(), "0001ff")
+  assert_eq((row.bytes("blob") ?? octets([])).hex(), "00ff10")
+  assert_eq((row.bytes("image") ?? octets([])).hex(), "0001ff")
+  assert_eq((row.bytes("place") ?? octets([])).hex(), "0102")
+  assert_eq((row.bytes("number") ?? octets([])).to_string() ?? "", "-5")
+  assert_eq(row.type_of("place"), "a type of its own (UDT)")
+  assert_eq(row.type_of("image"), "image")
+  assert_eq(row.type_of("binary"), "binary")
+  assert_eq(row.type_of("blob"), "varbinary")
+  assert_eq(row.type_of("untyped"), "nothing")
+
+  assert_eq(row.int("tiny") ?? 0, 255)
+  assert_eq(row.int("small") ?? 0, -2)
+  assert_eq(row.int("fixed") ?? 0, 42)
+  assert_eq(row.float("real") ?? 0.0, 1.5)
+  assert(row.bool("yes") ?? false)
+  assert_eq("{row.decimal("price") ?? 0}", "1234.5678")
+  assert_eq((row.timestamp("offset") ?? time.now()).iso(), "2026-12-31T20:00:00.5-05:00")
+  assert_eq((row.timestamp("date") ?? time.now()).iso(), "2026-12-31T00:00:00Z")
+  assert_eq((row.timestamp("datetime2") ?? time.now()).unix(), time.date_time(2026, 12, 31, 23, 59, 58).unix())
+  assert_eq((row.timestamp("small_datetime") ?? time.now()).iso(), "2026-12-31T13:45:00Z")
+
+  // NULL, read every way.
+  assert_eq(row.string("nothing"), none)
+  assert_eq(row.int("nothing"), none)
+  assert_eq(row.float("nothing"), none)
+  assert_eq(row.decimal("nothing"), none)
+  assert_eq(row.bool("nothing"), none)
+  assert_eq(row.string("untyped"), none)
+  match row.bytes("nothing") {
+    some(_) -> assert(false)
+    none -> {}
+  }
+  match row.timestamp("nothing") {
+    some(_) -> assert(false)
+    none -> {}
+  }
+  assert_eq(row.columns_of().len(), 34)
+  db.close()
+  p.stop()
+}
+
+// A type that takes each column in another way than its own.
+type Mixed {
+  number: Float
+  yes: Bool
+  tiny: Int
+  float: Float
+  real: Float
+  price: Decimal
+  date: time.Time
+  blob: Bytes
+  nothing: String?
+  text: String
+}
+
+type Wrong {
+  varchar: Int
+}
+
+type WrongDate {
+  varchar: time.Time
+}
+
+type Missing {
+  colour: String
+}
+
+type Empty {
+  nothing: String
+}
+
+fn test_a_type_that_asks_for_something_else() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let m: Mixed = db.one("types")?
+  assert_eq(m.number, -5.0)
+  assert(m.yes)
+  assert_eq(m.tiny, 255)
+  assert_eq(m.float, -2.25)
+  assert_eq(m.real, 1.5)
+
+  let a: Wrong! = db.one("types")
+  assert(why(a).contains("\"varchar\" holds varchar that can't be read as"))
+  assert(not why(a).contains("caf"))
+  let b: WrongDate! = db.one("types")
+  assert(why(b).contains("can't be read as"))
+  let c: Missing! = db.one("types")
+  assert(why(c).contains("no column \"colour\""))
+  let d: Empty! = db.one("types")
+  assert(why(d).contains("is empty (NULL)"))
+  db.close()
+  p.stop()
+}
+
+fn test_values_with_types() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let t = time.date_time(2026, 12, 31, 23, 59, 58)
+  let row = db.one_with("select ? as a, ? as b, ? as c, ? as d, ? as e, ? as f, ? as g, ? as h", [
+    sqlserver.guid("6f9619ff-8b86-d011-b42d-00c04fc964ff"),
+    sqlserver.date(t),
+    sqlserver.moment(t.with_offset(-18000)),
+    sqlserver.decimal(19.99),
+    sqlserver.blob(octets([0, 255])),
+    sqlserver.xml("<a/>"),
+    sqlserver.null_of(values.VarBinary),
+    sqlserver.varchar("Laval"),
+  ])?
+  assert_eq(p.ear.last("types "), "@p1 uniqueidentifier,@p2 date,@p3 datetimeoffset(7),@p4 decimal(9,2),@p5 varbinary(8000),@p6 xml,@p7 varbinary(8000),@p8 varchar(8000)")
+  assert_eq(row.string("a") ?? "", "6f9619ff-8b86-d011-b42d-00c04fc964ff")
+  assert_eq(row.string("b") ?? "", "2026-12-31")
+  assert_eq(row.string("c") ?? "", "2026-12-31 18:59:58.0000000 -05:00")
+  assert_eq(row.string("d") ?? "", "19.99")
+  assert_eq((row.bytes("e") ?? octets([])).hex(), "00ff")
+  assert_eq(row.string("f") ?? "", "<a/>")
+  assert_eq(row.string("h") ?? "", "Laval")
+
+  // What `{value}` becomes for each of BinX's types.
+  let yes = true
+  let price = 12.50
+  let rate: Float = 2.5
+  let photo = octets([1, 2])
+  let nobody: String? = none
+  let moment = time.utc_moment(t.unix() * 1_000_000_000 + 120_000_000)
+  let again = db.one("select {yes} as yes, {price} as price, {rate} as rate, {photo} as photo, {nobody} as nobody, {moment} as moment, {t} as t")?
+  assert_eq(again.bool("yes") ?? false, true)
+  assert_eq("{again.decimal("price") ?? 0}", "12.5")
+  assert_eq(again.string("moment") ?? "", "2026-12-31T23:59:58.120")
+  assert_eq(again.string("t") ?? "", "2026-12-31T23:59:58")
+  assert_eq(again.string("nobody"), none)
+  assert_eq(sqlserver.time_text(time.utc_moment(1_234)), "1970-01-01T00:00:00.0000012")
+
+  // By name, in any order.
+  let named = db.one_with("select @city as city, @id as id", [sqlserver.integer(5).named("@id"), sqlserver.text("Laval").named("city")])?
+  assert_eq(named.string("city") ?? "", "Laval")
+
+  // Long ones go in pieces.
+  let long = "é".repeat(50_000)
+  assert_eq(db.one("select {long} as long")?.string("long") ?? "", long)
+  db.close()
+  p.stop()
+}
+
+// The signs of a statement: only its own `?` are values.
+fn test_where_the_values_go() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let sql = "exec x '? it''s', [a?]]b], \"?\" -- ?\n, ? /* ? /* ? */ ? */, ?"
+  let _ = db.exec(sql, ["a", none])?
+  assert_eq(p.ear.last("sql "), "exec x '? it''s', [a?]]b], \"?\" -- ?\n, @p1 /* ? /* ? */ ? */, @p2")
+  let _ = db.exec("exec x ? '", ["a"])?
+  let _ = db.exec("exec x ? /* never ends", ["a"])?
+  let _ = db.exec("exec x ? --", ["a"])?
+
+  assert(why(db.query("select ?, ?", ["a"])).contains("takes 2 values, got 1"))
+  assert(why(db.query_with("select ?", [sqlserver.text("a").named("x")])).contains("not with ?"))
+  assert(why(db.query_with("select @x", [sqlserver.text("a").named("x nvarchar(1); drop table orders --")])).contains("only letters"))
+  var many: List[String?] = []
+  for _ in 0..2101 {
+    many.push("x")
+  }
+  assert(why(db.query("select @p1", many)).contains("2100 values at most"))
+  db.close()
+  p.stop()
+}
+
+fn test_what_changed() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  assert_eq(db.run("update a b c")?, 4)
+  let city = "Laval"
+  assert_eq(db.exec("delete from orders where city = {city}")?, 7)
+  assert_eq(db.exec_with("delete from orders", [])?, 3)
+  assert_eq(db.insert("insert into orders (city) values ({city})")?, 42)
+  assert_eq(db.insert_with("insert into orders (city) values (?)", [sqlserver.text("a")])?, 42)
+  assert_eq(db.insert("insert into no_identity (city) values ({city}) -- last")?, 0)
+
+  let all = db.results("two")?
+  assert_eq(all.results.len(), 2)
+  assert_eq(all.affected, 3)
+  assert_eq(all.results[1].count(), 2)
+  assert_eq(all.results[1].rows()[1].int("b") ?? 0, 3)
+  assert_eq(db.results_with("update x", [])?.rows().len(), 0)
+  assert_eq(db.query("two")?.len(), 1)
+  assert(why(db.one("update x")).contains("gave no row"))
+  assert(why(db.one("numbers 2")).contains("gave 2 rows"))
+  db.ping()?
+  db.close()
+  p.stop()
+}
+
+fn test_errors_and_messages() -> ! {
+  let p = start(Rules())?
+  let heard: shared.Table[Int, String] = shared.table()
+  let db = sqlserver.settings("{p.address()};max_messages=2")?
+    .with_messages(fn(m) => heard.put(heard.len(), m.text))
+    .open()?
+  match db.run("fail 547 16 The INSERT conflicted") {
+    ok(_) -> assert(false)
+    err(e) -> {
+      assert_eq(e.message, "sqlserver: The INSERT conflicted [547]")
+      assert_eq(e.fields["state"] ?? "", "1")
+      assert_eq(e.fields["class"] ?? "", "16")
+      assert_eq(e.fields["line"] ?? "", "3")
+      assert_eq(e.fields["server"] ?? "", "PRETEND")
+      assert_eq(e.fields["procedure"] ?? "", "close_order")
+      assert((e.fields["others"] ?? "").contains("terminated"))
+    }
+  }
+  // The connection goes on after an error.
+  assert_eq(db.results("print hello there")?.messages[0].text, "hello there")
+  assert_eq(db.results("print_many 5")?.messages.len(), 2)
+  assert_eq(heard.get(1) ?? "", "hello there")
+  assert_eq(heard.len(), 7)
+  db.close()
+  p.stop()
+}
+
+fn test_rows_one_by_one() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let sum = shared.number(0)
+  db.each("numbers 20000", [], fn(row) {
+    sum.add(row.int("id") ?? 0)
+  })?
+  assert_eq(sum.get(), 199_990_000)
+
+  // Stopped by whoever reads: the server is told, and the connection goes on.
+  let seen = shared.number(0)
+  let got: ! = db.each("endless", [], fn(_row) -> ! {
+    if seen.add(1) == 250 {
+      return Invalid("enough")
+    }
+  })
+  assert_eq(whyless(got), "enough")
+  assert_eq(seen.get(), 250)
+  assert_eq(db.one("numbers 1")?.int("id") ?? -1, 0)
+  assert_eq(p.ear.times("stop"), 1)
+
+  // Another question inside it is refused, and not mixed with it.
+  let inside: ! = db.each_with("numbers 3", [], fn(_row) -> ! {
+    let _ = db.run("select 1")?
+  })
+  assert(whyless(inside).contains("in the middle of another question"))
+
+  // Each wait has the whole limit.
+  let quick = db.with_timeout(400)
+  let rows = shared.number(0)
+  quick.each("slow", [], fn(_row) {
+    rows.add(1)
+  })?
+  assert_eq(rows.get(), 3)
+  db.close()
+  p.stop()
+}
+
+fn test_a_statement_prepared_once() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let find = db.prepare("select ? as city")?
+  assert_eq(find.fetch(["Laval"])?[0].string("city") ?? "", "Laval")
+  assert_eq(find.fetch(["Lévis"])?[0].string("city") ?? "", "Lévis")
+  assert_eq(p.ear.times("prepare"), 1)
+  assert_eq(p.ear.last("prepare "), "select @p1 as city | @p1 nvarchar(4000)")
+
+  // Other types: another plan.
+  assert_eq(find.fetch_with([sqlserver.integer(5)])?[0].int("city") ?? 0, 5)
+  assert_eq(p.ear.times("prepare"), 2)
+
+  let filled: List[City] = find.fetch(["Québec"])?
+  assert_eq(filled[0].city, "Québec")
+  let again: List[City] = find.fetch_with([sqlserver.text("Gatineau")])?
+  assert_eq(again[0].city, "Gatineau")
+
+  let other = db.prepare("update orders set x = ?")?
+  assert_eq(other.apply(["1"])?, 6)
+  assert_eq(other.apply_with([sqlserver.text("1")])?, 6)
+  find.release()?
+  assert_eq(p.ear.times("free"), 2)
+  assert_eq(find.fetch(["Laval"])?.len(), 1)
+  assert_eq(p.ear.times("prepare"), 4)
+
+  let none_at_all = db.prepare("update orders")?
+  assert_eq(none_at_all.apply([])?, 2)
+  assert_eq(p.ear.last("prepare "), "update orders | NULL")
+  assert(why(none_at_all.apply(["1"])) == "it worked")
+  assert(why(find.fetch([])).contains("takes 1 values"))
+  assert(why(db.prepare("fail 102 15 wrong ?")?.apply(["1"])).contains("[102]"))
+  db.close()
+  p.stop()
+}
+
+type City {
+  city: String
+}
+
+// A statement whose number the server doesn't know any more, as after a session's reset.
+fn test_a_statement_that_the_server_forgot() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let one = db.prepare("select ? as city")?
+  let _ = one.fetch(["Laval"])?
+  let _ = db.run("forget")?
+  assert_eq(one.fetch(["Lévis"])?[0].string("city") ?? "", "Lévis")
+  assert_eq(p.ear.times("prepare"), 2)
+  db.close()
+  p.stop()
+}
+
+fn test_procedures() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let called = db.call("dbo.close_order", [
+    sqlserver.integer(42).named("order"),
+    sqlserver.null_of(values.Money).named("total").out(),
+    sqlserver.text("Laval").named("city").out(),
+  ])?
+  assert_eq(p.ear.last("call "), "[dbo].[close_order] order=42,total=NULL out,city=Laval out")
+  assert_eq(called.status ?? 0, 5)
+  assert_eq(called.output().decimal("total"), none)
+  assert_eq(called.output().string("city") ?? "", "Laval")
+  assert_eq(called.rows()[0].int("id") ?? 0, 7)
+  assert_eq(db.call("[my schema].\"say \"\"hi\"\"\"", [sqlserver.text("x")])?.status ?? 1, 0)
+  assert_eq(p.ear.last("call "), "[my schema].[say \"hi\"] =x")
+
+  for name in ["dbo.x; drop table y", "[never", "a.b.c.d.e", "[a]b", "", "a..b"] {
+    assert(why(db.call(name, [])).starts_with("sqlserver: "))
+  }
+  db.close()
+  p.stop()
+}
+
+fn test_a_table_as_a_value() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let _ = db.exec_with("insert into picked select * from ?", [
+    sqlserver.table("dbo.Ids", [[sqlserver.int32(1), sqlserver.text("a")], [sqlserver.int32(2), sqlserver.null_value()]]),
+  ])?
+  assert_eq(p.ear.last("types "), "@p1 [dbo].[Ids] readonly")
+
+  let _ = db.call("pick", [sqlserver.table("Ids", [[sqlserver.int32(1)]]).named("ids"), sqlserver.table("dbo.Ids", [])])?
+  // MS-TDS: the type, its names, its columns, then 1 before each row and 0 at the end.
+  assert_eq(p.ear.last("call "), "[pick] ids=table f3000003490064007300" + "0100" + "00000000" + "0100" + "2604" + "00" + "00" + "0104" + "01000000" + "00,=table f30003640062006f0003490064007300ffff0000")
+
+  assert(why(db.call("pick", [sqlserver.table("a.b.Ids", [])])).contains("its schema at most"))
+  assert(why(db.call("pick", [sqlserver.table("Ids", [[sqlserver.int32(1)], []])])).contains("same number of values"))
+  assert(why(db.exec_with("select ?", [sqlserver.table("x'y", [])])).contains("goes in brackets"))
+  db.close()
+  p.stop()
+}
+
+fn test_transactions() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  assert_eq(db.status().text(), "idle")
+  db.begin()?
+  assert_eq(db.status().text(), "transaction")
+  assert(whyless(db.begin()).contains("already"))
+  let _ = db.run("update orders")?
+  db.savepoint("before ]it")?
+  assert_eq(p.ear.last("sql "), "save transaction [before ]]it]")
+  db.rollback_to("before ]it")?
+  db.commit()?
+  assert(whyless(db.commit()).contains("no transaction"))
+  db.begin_with(sqlserver.Snapshot)?
+  db.rollback()?
+  db.rollback()?
+
+  let three = db.transaction(fn(tx) -> Int! {
+    let _ = tx.run("update orders")?
+    3
+  })?
+  assert_eq(three, 3)
+
+  let failed: Int! = db.transaction(fn(tx) -> Int! {
+    let _ = tx.run("fail 547 16 no")?
+    3
+  })
+  assert(why(failed).contains("[547]"))
+  assert_eq(db.status().text(), "idle")
+
+  for level in sqlserver.Isolation.all() {
+    db.transaction_with(level, fn(tx) -> ! {
+      tx.ping()?
+    })?
+  }
+  assert_eq(p.ear.each("transaction 5 "), ["0", "5", "0", "0", "1", "2", "3", "4", "5"])
+  assert_eq(p.ear.last("sql "), "set transaction isolation level read committed")
+
+  // The server undid it by itself: a commit after that isn't a success.
+  let undone: Int! = db.transaction(fn(tx) -> Int! {
+    let _ = tx.run("undone") catch _ { 0 }
+    3
+  })
+  assert(why(undone).contains("no transaction to commit"))
+  assert_eq(p.ear.times("wrong"), 0)
+  db.close()
+  p.stop()
+}
+
+fn test_locks() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  assert(db.lock("reports", 100)?)
+  assert_eq(p.ear.last("call "), "[sp_getapplock] Resource=reports,LockMode=Exclusive,LockOwner=Session,LockTimeout=100")
+  db.unlock("reports")?
+  assert(not db.lock("taken", 0)?)
+  assert(why(db.lock("deadlock", 0)).contains("deadlock"))
+  assert(why(db.lock("wrong", 0)).contains("-999"))
+  assert_eq(db.with_lock("reports", 0, fn(_c) => 7)?, 7)
+  assert(why(db.with_lock("taken", 0, fn(_c) => 7)).contains("somebody else"))
+  assert(why(db.with_timeout(100).lock("reports", 60_000)) == "it worked")
+  db.close()
+  p.stop()
+}
+
+fn test_scripts() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let changed = db.run_script("""
+    update a
+    go
+    select 'go
+    go' /* and /* a
+    GO
+    */ comment
+    go
+    */ -- '
+    [go
+    go]
+    Go 3 -- three times
+      go
+    update c d
+    """)?
+  assert_eq(changed, 5)
+  assert_eq(p.ear.times("sql select 'go"), 3)
+  assert_eq(p.ear.each("sql ").len(), 5)
+  assert(why(db.run_script("update a\ngo away")).contains("GO takes"))
+  assert(why(db.run_script("update a\ngo 2 3")).contains("GO takes"))
+  assert_eq(db.run_script("update a\r\nGO 0\r\nupdate b")?, 2)
+  db.close()
+  p.stop()
+}
+
+fn test_who_hears_of_changes() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let _ = db.notified("orders", "service=OrdersChanged", 60).query("select id from dbo.orders")?
+  assert_eq(p.ear.last("notice "), "orders|service=OrdersChanged|60000")
+  assert_eq(p.ear.times("wrong"), 0)
+  db.close()
+  p.stop()
+}
+
+fn test_who_hears_of_statements() -> ! {
+  let p = start(Rules())?
+  let ear = p.ear
+  let db = p.connect()?.traced(
+    fn(about) {
+      ear.hear("start {about.join("|")}")
+      "token"
+    },
+    fn(token, about) => ear.hear("end {token} {about.join("|")}"),
+  )
+  let _ = db.query("numbers 3")?
+  assert_eq(ear.last("start "), "db.system.name|microsoft.sql_server|db.namespace|shop|db.operation.name|NUMBERS|db.query.text|numbers 3|server.address|localhost|server.port|{p.port}")
+  assert_eq(ear.last("end "), "token db.response.returned_rows|3")
+  let _ = db.run("fail 229 14 no") catch _ { 0 }
+  assert(ear.last("end ").contains("error.type|229"))
+  let _ = db.query("select ?", ["a", "b"]) catch _ { [] }
+  assert(ear.last("end ").contains("error.type|Invalid"))
+  let _ = db.call("nothing", [])?
+  assert(ear.last("start ").contains("exec [nothing]"))
+  let _ = db.call("nothing", [sqlserver.guid("x")]) catch _ { return }
+  assert(false)
+}
+
+fn test_names_of_tables_and_columns() {
+  assert_eq(why(sqlserver.identifier("a]b")), "it worked")
+  assert_eq(sqlserver.identifier("a]; drop table b --") ?? "", "[a]]; drop table b --]")
+  assert_eq(sqlserver.identifiers(["dbo", "my orders"]) ?? "", "[dbo].[my orders]")
+  assert_eq(sqlserver.identifier("commandé 🍁") ?? "", "[commandé 🍁]")
+  assert(why(sqlserver.identifier("")).contains("1 to 128"))
+  assert(why(sqlserver.identifier("x".repeat(129))).contains("1 to 128"))
+  assert(why(sqlserver.identifier("a\0b")).contains("control"))
+  assert(why(sqlserver.identifier("a\u{85}b")).contains("control"))
+  assert(why(sqlserver.identifiers([])).contains("1 to 4"))
+}

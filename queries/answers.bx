@@ -1,0 +1,308 @@
+/*
+  What the server answers to a statement: its results, how many rows it changed, what a
+  procedure gives back, or its error.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.packets.{ANSWER, Incoming, garbled}
+import connection.reading.{Look}
+import connection.server_errors.{Message, server_error}
+import connection.tokens.{DONE_MORE, DONE_STOPPED, Outgoing}
+import rows.blocks.{Block}
+import rows.columns.{Columns, columns_of}
+import rows.rows.{Row, rows_of}
+import rows.spots.{BROKEN, OVER, Rows}
+
+// One result: the rows of one SELECT (or of an OUTPUT clause).
+type Result {
+  blocks: List[Block]
+  columns: Columns
+
+  fn rows(self) -> List[Row] {
+    rows_of(self.blocks)
+  }
+
+  // How many rows.
+  fn count(self) -> Int {
+    var n = 0
+    for b in self.blocks {
+      n += b.size()
+    }
+    n
+  }
+}
+
+// All that a statement, or a procedure, gave.
+type Outcome {
+  results: List[Result] = []
+
+  // The rows changed, by all the statements in it.
+  affected: Int = 0
+
+  // A procedure's return code; none for anything else.
+  status: Int? = none
+  private outputs: List[Outgoing] = []
+
+  // What the server said that isn't an error: PRINT, warnings.
+  messages: List[Message] = []
+
+  // The first result's rows; none without one.
+  fn rows(self) -> List[Row] {
+    rows_of(self.blocks())
+  }
+
+  fn blocks(self) -> List[Block] {
+    self.results.len() == 0 ? [] : self.results[0].blocks
+  }
+
+  fn count(self) -> Int {
+    self.results.len() == 0 ? 0 : self.results[0].count()
+  }
+
+  // This, when it has one row: anything else is a failure.
+  fn only(self) -> Outcome! {
+    let n = self.count()
+    if n == 0 {
+      return NotFound("sqlserver: the query gave no row")
+    }
+    if n > 1 {
+      return Conflict("sqlserver: the query gave {n} rows, and one was expected")
+    }
+    self
+  }
+
+  // The first output, when it's a number: a prepared statement's.
+  fn first_number(self) -> Int? {
+    if self.outputs.len() == 0 {
+      return none
+    }
+    let row = self.output()
+    row.block.spot(0, 0) < 0 ? none : row.block.int_at(row.block.spot(0, 0), 0)
+  }
+
+  var fn add_output(self, o: Outgoing) {
+    self.outputs.push(o)
+  }
+
+  // A procedure's output parameters, as the columns of a row: `called.output().int("total")`.
+  fn output(self) -> Row {
+    var data: List[Byte] = []
+    var at: List[Int] = []
+    for o in self.outputs {
+      at.push(o.spot < 0 ? -1 : data.len() + o.spot)
+      data.append(o.data)
+    }
+    Row(Block(columns_of(self.outputs.map(fn(o) => o.column)), data.to_bytes(), at), 0)
+  }
+}
+
+// Gets the rows as they come, in place of keeping them: see queries/streaming.bx.
+type Taker {
+  take: fn(Block) -> !
+}
+
+// The errors of one answer that are kept: one statement can give one for each row.
+let MOST_ERRORS = 100
+
+/*
+  An answer being read. Its errors are given at the end: what the server sends after one
+  is read too, so that the next answer isn't taken for this one's.
+*/
+type Reader {
+  conn: Conn
+  wire: Incoming
+  taker: Taker?
+  out: Outcome = Outcome()
+
+  // The server's error, and whether it was stopped before its end.
+  error: Error? = none
+  stopped: Bool = false
+
+  private errors: List[Message] = []
+  private cols: Columns = Columns()
+  private blocks: List[Block] = []
+
+  // A result's columns came, and not its end.
+  private open: Bool = false
+  private final: Bool = false
+
+  var fn read(self) -> ! {
+    while true {
+      self.wire.gather(1)?
+      if self.wire.left() == 0 {
+        break
+      }
+      if self.final {
+        return garbled("something after the end of an answer")
+      }
+
+      match self.wire.token(self.conn.secrets)? {
+        RowsNext -> self.rows()?
+
+        Header(list) -> {
+          self.end_result()
+          self.cols = columns_of(list)
+          self.open = self.cols.count > 0
+        }
+
+        Done(state, command, count) -> {
+          // 0xC1: a SELECT, which changes nothing.
+          if command != 0xC1 {
+            self.out.affected += count
+          }
+          self.end_result()
+          self.stopped = self.stopped or state & DONE_STOPPED != 0
+          self.final = state & DONE_MORE == 0
+        }
+
+        Wrong(m) -> {
+          if self.errors.len() < MOST_ERRORS {
+            self.errors.push(m)
+          }
+        }
+        Said(m) -> {
+          self.conn.cfg.said(m)
+          let most = self.conn.cfg.max_messages
+          if self.out.messages.len() < most or most == 0 {
+            self.out.messages.push(m)
+          }
+        }
+        Returned(status) -> self.out.status = status
+        Output(o) -> self.out.add_output(o)
+        Change(kind, data) -> self.change(kind, data)?
+        Other, Features(_) -> {}
+        _ -> return garbled("a login's message in the answer to a query")
+      }
+    }
+
+    if not self.final {
+      return garbled("an answer without an end")
+    }
+    if self.errors.len() > 0 {
+      self.error = server_error(self.errors)
+    }
+  }
+
+  private var fn end_result(self) {
+    if self.open {
+      self.out.results.push(Result(self.blocks, self.cols))
+      self.blocks = []
+      self.open = false
+    }
+  }
+
+  // The rows that follow each other, until something else comes.
+  private var fn rows(self) -> ! {
+    if not self.open {
+      return garbled("rows without columns")
+    }
+    while true {
+      var got = Rows()
+      got.read(self.wire.data, self.wire.at, self.cols)
+      let data = self.wire.data
+      self.wire.at = got.next
+
+      if got.at.len() > 0 {
+        let b = Block(self.cols, data, got.at)
+        match self.taker {
+          none -> self.blocks.push(b)
+          some(t) -> {
+            let take = t.take
+            take(b)?
+            // The server's time starts again: this one was the reader's.
+            self.wire.deadline = after(self.conn.cfg.query_timeout)
+          }
+        }
+      }
+
+      if got.stop == OVER {
+        return
+      }
+      if got.stop == BROKEN {
+        return garbled("a row's lengths")
+      }
+      if self.wire.left() == 0 and self.wire.ended {
+        return
+      }
+      let most = self.conn.cfg.max_row
+      if most > 0 and self.wire.left() > most {
+        return Unavailable("sqlserver: a row is larger than max_row allows ({most} bytes): ask for less, or raise max_row", {"limit": "max_row"})
+      }
+      self.wire.more()?
+    }
+  }
+
+  private fn change(self, kind: Int, data: Bytes) -> ! {
+    match kind {
+      // A transaction begins, or this connection joins one.
+      8, 11 -> {
+        var look = Look(data)
+        let size = look.byte()
+        let number = look.int64()
+        if size != 8 or look.short {
+          return garbled("a transaction's number")
+        }
+        let _ = self.conn.live.transaction.set(number)
+      }
+      // It ends: committed, rolled back, given to another connection, or by itself.
+      9, 10, 12, 17 -> {
+        let _ = self.conn.live.transaction.set(0)
+      }
+      _ -> {}
+    }
+  }
+}
+
+// ================================================================ after a stop
+
+/*
+  Passes over all that comes, until the server says that it stopped: the last 13 bytes
+  of a message, a DONE with that bit.
+*/
+fn skip_to_stop(from: Incoming, deadline: Int) -> Incoming! {
+  var wire = from
+  let read = wire.data.len()
+  var last = wire.data.slice(read < 13 ? 0 : read - 13, read).to_list()
+  if wire.ended {
+    if is_stop(last) {
+      return wire
+    }
+    last = []
+  }
+
+  while true {
+    var at = 0
+    while wire.raw.len() - at >= 8 {
+      let size = wire.raw.uint16_be(at + 2)
+      if wire.raw.byte(at) != ANSWER or size < 8 {
+        return garbled("what came isn't a packet of an answer")
+      }
+      if wire.raw.len() - at < size {
+        break
+      }
+      last.append(wire.raw.slice(size > 21 ? at + size - 13 : at + 8, at + size))
+      if wire.raw.byte(at + 1) & 1 != 0 {
+        if is_stop(last) {
+          wire.raw = wire.raw.slice(at + size, wire.raw.len())
+          return wire
+        }
+        last = []
+      } else if last.len() > 13 {
+        last = last.slice(last.len() - 13, last.len())
+      }
+      at += size
+    }
+    wire.raw = wire.raw.slice(at, wire.raw.len())
+
+    match wire.link.recv(deadline)? {
+      some(more) -> wire.raw = wire.raw + more
+      none -> return Unavailable("sqlserver: the server closed the connection", {"broken": "yes"})
+    }
+  }
+}
+
+private fn is_stop(last: List[Byte]) -> Bool {
+  let n = last.len()
+  n >= 13 and last[n - 13] >= 0xFD and last[n - 12] & DONE_STOPPED != 0
+}

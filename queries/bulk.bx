@@ -1,0 +1,283 @@
+/*
+  Bulk loading: many rows into a table in one message, without a statement for each.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.packets.{BULK, garbled, packet}
+import connection.writing.{Writer}
+import pool.lending.{borrow_for, give_back_after, lent_out}
+import queries.answers.{Outcome}
+import queries.asking.{IDLE, SENDING}
+import queries.names.{identifier, identifiers, parts_of}
+import pool.pooling.{Ask}
+import rows.cells.{shown}
+import rows.columns.{Columns}
+import rows.kinds.{Kind, Shape, NVARCHAR, VARBINARY, VARCHAR}
+import rows.values.{Value, declared}
+
+/*
+  How the server takes the rows. As it is, it checks nothing that the table's constraints
+  ask, runs no trigger, gives its own numbers to an identity column, and puts a column's
+  default where a row has NULL: that is how SQL Server loads, and what makes it quick.
+*/
+type BulkOptions {
+  check_constraints: Bool = false
+  fire_triggers: Bool = false
+
+  // NULL stays NULL, where the column has a default.
+  keep_nulls: Bool = false
+
+  // The numbers of an identity column are the rows', and not the server's.
+  keep_identity: Bool = false
+
+  // The whole table locked meanwhile: quicker into an empty one.
+  table_lock: Bool = false
+
+  // How many rows, or kilobytes, are coming, for the server's plan. 0: not said.
+  rows: Int = 0
+  kilobytes: Int = 0
+
+  // Columns by which the rows are in order already, as the table's own index has them.
+  order: List[String] = []
+}
+
+extend Conn {
+  /*
+    Loads rows into a table: the names of its columns, and each row's values in that order.
+    Gives how many the server took. All of them, or none.
+
+      db.bulk("dbo.orders", ["id", "city"], [
+        [sqlserver.integer(1), sqlserver.text("Laval")],
+        [sqlserver.integer(2), sqlserver.text("Québec")],
+      ])?
+  */
+  fn bulk(self, table: String, columns: List[String], rows: List[List[Value]]) -> Int! {
+    self.bulk_with(table, columns, rows, BulkOptions())
+  }
+
+  fn bulk_with(self, table: String, columns: List[String], rows: List[List[Value]], options: BulkOptions) -> Int! {
+    var load = self.bulk_into(table, columns, options)?
+    load.add(rows) catch e {
+      load.stop()
+      return e
+    }
+    load.done()
+  }
+
+  /*
+    The same for more rows than fit in memory: `add` some, as many times as needed, and
+    then `done`. The connection is the load's until then.
+
+      var load = db.bulk_into("dbo.orders", ["id", "city"], sqlserver.BulkOptions())?
+      load.add(first)?
+      load.add(second)?
+      let count = load.done()?
+  */
+  fn bulk_into(self, table: String, columns: List[String], options: BulkOptions) -> Bulk! {
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        let load: Bulk! = c.start_load(table, columns, options, true)
+        match load {
+          err(e) -> give_back_after(c, box, e)
+          ok(_) -> {}
+        }
+        load
+      }
+      _ -> self.start_load(table, columns, options, false)
+    }
+  }
+
+  private fn start_load(self, table: String, columns: List[String], options: BulkOptions, borrowed: Bool) -> Bulk! {
+    if columns.len() == 0 {
+      return Invalid("sqlserver: a load needs the names of its columns")
+    }
+    let into = identifiers(parts_of(table)?)?
+    var names: List[String] = []
+    for c in columns {
+      names.push(identifier(c)?)
+    }
+
+    // The columns' types, as the server has them.
+    let out = self.ran_here("select top (0) {names.join(", ")} from {into}", [], none)?
+    if out.results.len() == 0 or out.results[0].columns.count != columns.len() {
+      return garbled("a table's columns")
+    }
+    let cols = out.results[0].columns
+    var types: List[Kind] = []
+    for i in 0..cols.count {
+      types.push(kind_for(cols, i)?)
+    }
+
+    var defined: List[String] = []
+    for i, name in names {
+      defined.push("{name} {declared(types[i])}")
+    }
+    let _ = self.ran_here("insert bulk {into} ({defined.join(", ")}){with_options(options)?}", [], none)?
+
+    // The rows' message begins: the connection is this load's.
+    if not self.live.busy.swap(IDLE, SENDING) {
+      return Conflict("sqlserver: this connection is in the middle of another question")
+    }
+    var w = Writer()
+    w.byte(0x81)
+    w.int16(cols.count)
+    for i in 0..cols.count {
+      w.int32(0)
+      w.int16(cols.flags(i))
+      w.kind(types[i])
+      w.short_text(cols.name(i))
+    }
+    Bulk(self, table, columns, types, w, borrowed)
+  }
+}
+
+// The type that a column's values go as.
+private fn kind_for(cols: Columns, i: Int) -> Kind! {
+  let k = cols.kind(i)
+  match k.type {
+    // xml goes as text, the types of their own as their bytes, and the old large types
+    // as the ones that came after them.
+    0xF1, 0x63 -> Kind(NVARCHAR, kinds.Pieces, 0, 65535, 0, 0, k.collation, k.page)
+    0x23 -> Kind(VARCHAR, kinds.Pieces, 0, 65535, 0, 0, k.collation, k.page)
+    0xF0, 0x22 -> Kind(VARBINARY, kinds.Pieces, 0, 65535)
+    0x62 -> Invalid("sqlserver: the column {shown(cols.name(i))} is sql_variant, which bulk doesn't load: use insert")
+    _ -> k
+  }
+}
+
+@trusted(sql)
+private fn with_options(o: BulkOptions) -> String! {
+  var out: List[String] = []
+  if o.check_constraints {
+    out.push("check_constraints")
+  }
+  if o.fire_triggers {
+    out.push("fire_triggers")
+  }
+  if o.keep_nulls {
+    out.push("keep_nulls")
+  }
+  if o.keep_identity {
+    out.push("keep_identity")
+  }
+  if o.table_lock {
+    out.push("tablock")
+  }
+  if o.rows > 0 {
+    out.push("rows_per_batch = {o.rows}")
+  }
+  if o.kilobytes > 0 {
+    out.push("kilobytes_per_batch = {o.kilobytes}")
+  }
+  if o.order.len() > 0 {
+    var names: List[String] = []
+    for name in o.order {
+      names.push("{identifier(name)?} asc")
+    }
+    out.push("order ({names.join(", ")})")
+  }
+  out.len() == 0 ? "" : " with ({out.join(", ")})"
+}
+
+// Rows on their way into a table: see `bulk_into`.
+type Bulk {
+  private conn: Conn
+  table: String
+  columns: List[String]
+  private types: List[Kind]
+
+  // What isn't sent yet, and how many packets are.
+  private held: Writer
+
+  // This load took its connection from the pool, and gives it back.
+  private borrowed: Bool
+  private sent: Int = 0
+  private over: Bool = false
+
+  // More rows. They go to the server when a packet of them is full. A value that can't go
+  // into its column fails before any of these rows is sent.
+  var fn add(self, rows: List[List[Value]]) -> ! {
+    if self.over {
+      return Invalid("sqlserver: this load ended")
+    }
+    var w = Writer()
+    for i, row in rows {
+      if row.len() != self.columns.len() {
+        return Invalid("sqlserver: a row of the load has {row.len()} values, and {self.columns.len()} columns were named")
+      }
+      w.byte(0xD1)
+      for c, v in row {
+        w.value(v, self.types[c]) catch e {
+          return Invalid("{e.message} (row {i + 1}, column {shown(self.columns[c])})")
+        }
+      }
+    }
+    self.held.bytes(w.done())
+    self.send(false)?
+  }
+
+  // The end: the server takes the rows, all or none, and says how many.
+  var fn done(self) -> Int! {
+    if self.over {
+      return Invalid("sqlserver: this load ended")
+    }
+    self.held.byte(0xFD)
+    self.held.int32(0)
+    self.held.int64(0)
+    self.send(true)?
+    self.over = true
+
+    let out: Outcome! = self.conn.answer_of_load()
+    match self.conn.home {
+      none -> {}
+      some(box) -> {
+        // Only one that this load took from the pool; an acquired one is its owner's.
+        if self.borrowed {
+          match out {
+            ok(_) -> lent_out(self.conn, box)
+            err(e) -> give_back_after(self.conn, box, e)
+          }
+        }
+      }
+    }
+    out?.affected
+  }
+
+  // Leaves it there: nothing is loaded. The connection ends, since the server is in the
+  // middle of the message; a pool opens another.
+  var fn stop(self) {
+    if self.over {
+      return
+    }
+    self.over = true
+    self.conn.link.shut()
+    match self.conn.home {
+      some(box) -> {
+        if self.borrowed {
+          box.send(pooling.Give(self.conn.lent, false))
+        }
+      }
+      none -> {}
+    }
+  }
+
+  private var fn send(self, last: Bool) -> ! {
+    let most = self.conn.server.packet_size - 8
+    let b = self.held.done()
+    let deadline = after(self.conn.cfg.query_timeout)
+    var at = 0
+    while b.len() - at > most or last and at < b.len() {
+      let end = b.len() - at > most ? at + most : b.len()
+      self.sent += 1
+      let state = last and end == b.len() ? 1 : 0
+      self.conn.link.send(packet(BULK, state, self.sent, b.slice(at, end)), deadline) catch e {
+        self.stop()
+        return e
+      }
+      at = end
+    }
+    self.held = Writer(b.slice(at, b.len()).to_list())
+  }
+}

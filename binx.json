@@ -1,0 +1,13 @@
+{
+  "name": "sqlserver",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "dns": "github.com/binx-packages/dns@0.2.0"
+  },
+  "permissions": {
+    "dns": [
+      "network",
+      "files"
+    ]
+  }
+}

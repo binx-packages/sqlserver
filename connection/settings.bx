@@ -1,0 +1,359 @@
+/*
+  What an address says, one setting after the other.
+*/
+
+import connection.server_errors.{Message}
+import connection.{opening}
+
+// When a connection is inside TLS.
+enum Encrypt {
+  // TLS from the first byte, before any of SQL Server's own messages (TDS 8.0, from
+  // SQL Server 2022 on, and Azure SQL).
+  Strict = "strict"
+
+  // The whole connection. A server that says it can't is refused.
+  Yes = "yes"
+
+  // Only the login: what comes after it can be read, and changed, on the way.
+  LoginOnly = "login-only"
+
+  // Nothing.
+  No = "no"
+}
+
+// What a connection is for: an availability group sends the ones that only read to a
+// copy of the database.
+enum Intent {
+  ReadWrite = "read-write"
+  ReadOnly = "read-only"
+}
+
+// Gives a token of Microsoft Entra ID (Azure AD). It's called at each connection, with
+// who gives the tokens and for what they're asked when the server says so ("" when it
+// wasn't asked).
+type TokenSource {
+  give: fn(String, String) -> String!
+
+  // The server is asked first who gives the tokens.
+  asks: Bool
+}
+
+// A login of its own (Kerberos): gets what the server sent (nothing, the first time)
+// and gives what to answer.
+type OwnLogin {
+  answer: fn(Bytes) -> Bytes!
+}
+
+// Who hears what the server says that isn't an error: PRINT, warnings.
+type Listener {
+  hear: fn(Message)
+}
+
+// Everything an address says.
+type Config {
+  host: String = "localhost"
+
+  // 0: the instance's, which the SQL Browser says, or 1433.
+  port: Int = 0
+  instance: String = ""
+
+  // The connection that a server keeps for its administrators (DAC).
+  admin: Bool = false
+
+  user: String = ""
+
+  // Never written out: `dump(cfg)` and logs show [hidden].
+  #[Sensitive]
+  password: String = ""
+  #[Sensitive]
+  new_password: String = ""
+
+  // DOMAIN\user with a password is a Windows account: NTLM.
+  ntlm: Bool = false
+  database: String = ""
+
+  encrypt: Encrypt = Yes
+
+  // A file with the authorities to trust ("" for the system's), the name that the
+  // certificate has when it isn't the host's, and the only certificate that will do: a
+  // file with it, or its SHA-256.
+  ca: String = ""
+  certificate_name: String = ""
+  exact: String = ""
+  fingerprint: String = ""
+
+  // With encrypt=no: the password travels where others can read it.
+  clear_password: Bool = false
+
+  application: String = "binx"
+  workstation: String = ""
+  language: String = ""
+
+  // The bytes of a packet, from 512 to 32767.
+  packet_size: Int = 4096
+
+  intent: Intent = ReadWrite
+
+  // The other server of a mirrored database.
+  partner: String = ""
+
+  // A name with several addresses: all are tried at the same time.
+  multi_subnet: Bool = true
+
+  // A server may send the login on to another one.
+  follow_routing: Bool = true
+
+  // Milliseconds; 0 waits as long as it takes.
+  connect_timeout: Int = 15_000
+  query_timeout: Int = 30_000
+  browser_timeout: Int = 2_000
+  pool_timeout: Int = 30_000
+
+  // How long a pool uses one connection.
+  max_age: Int = 0
+
+  // Bytes: one row, one whole answer. And how many messages of an answer are kept.
+  max_row: Int = 67_108_864
+  max_answer: Int = 268_435_456
+  max_messages: Int = 1000
+
+  // SQL for each new connection, and each time that a pool lends one.
+  start: String = ""
+
+  token: TokenSource? = none
+  login: OwnLogin? = none
+  listener: Listener? = none
+
+  // How the addresses of a name are found: "" for the computer's own way.
+  finder: Finder? = none
+
+  // ================================================================ in a program
+
+  /*
+    Logs in with a token of Microsoft Entra ID (Azure AD), asked for at each new
+    connection. The package `azure` gives them:
+
+      let cfg = sqlserver.settings("Server=shop.database.windows.net;Database=shop")?
+        .with_token(fn() => account.token("https://database.windows.net/"))
+
+    A token only travels inside TLS.
+  */
+  fn with_token(self, give: fn() -> String!) -> Config {
+    var c = self
+    c.token = TokenSource(fn(_who, _what) => give(), false)
+    c
+  }
+
+  // The same when the server says who gives the tokens: `give` gets that address and
+  // the name of what the token is for.
+  fn with_token_for(self, give: fn(String, String) -> String!) -> Config {
+    var c = self
+    c.token = TokenSource(give, true)
+    c
+  }
+
+  // Logs in with messages of your own (Kerberos, through a library or a program): gets
+  // what the server sent, nothing the first time, and gives the answer.
+  fn with_login(self, answer: fn(Bytes) -> Bytes!) -> Config {
+    var c = self
+    c.login = OwnLogin(answer)
+    c
+  }
+
+  // SQL that each new connection runs first, and a pool's each time it's lent:
+  // "set lock_timeout 5000".
+  @sql(sql)
+  fn with_start(self, sql: String) -> Config {
+    var c = self
+    c.start = sql
+    c
+  }
+
+  // Who hears what the server says and isn't an error: PRINT, warnings.
+  fn with_messages(self, hear: fn(Message)) -> Config {
+    var c = self
+    c.listener = Listener(hear)
+    c
+  }
+
+  // Your own way from a name to its addresses.
+  fn with_addresses(self, find: fn(String) -> List[String]!) -> Config {
+    var c = self
+    c.finder = Finder(find)
+    c
+  }
+
+  fn said(self, m: Message) {
+    match self.listener {
+      some(l) -> {
+        let hear = l.hear
+        hear(m)
+      }
+      none -> {}
+    }
+  }
+
+  // ================================================================ in an address
+
+  /*
+    One setting from an address, by any of the names people write: "User ID", "uid",
+    "user_id". `original` is as it was written, for the message; the value never is in
+    one (it could be the password).
+  */
+  fn setting(self, name: String, original: String, value: String) -> Config! {
+    var c = self
+    match name {
+      "user" -> c.user = value
+      "password" -> c.password = value
+      "newpassword" -> c.new_password = value
+      "database" -> c.database = value
+      "certificate" -> c.ca = value
+      "servercertificate" -> c.exact = value
+      "certificatefingerprint" -> c.fingerprint = value
+      "hostnameincertificate" -> c.certificate_name = value
+      "applicationname" -> c.application = value
+      "workstation" -> c.workstation = value
+      "language" -> c.language = value
+      "failoverpartner" -> c.partner = value
+
+      "encrypt" -> {
+        c.encrypt = match value.lower() {
+          "strict" -> Strict
+          "yes", "true", "mandatory", "1" -> Yes
+          "login-only", "loginonly" -> LoginOnly
+          "optional", "false", "0" -> return weaker(original, value)
+          "no", "disable", "disabled" -> No
+          _ -> return Invalid("sqlserver: {original} must be strict, yes, login-only or no")
+        }
+      }
+
+      "clearpassword" -> c.clear_password = yes_no(original, value)?
+      "multisubnetfailover" -> c.multi_subnet = yes_no(original, value)?
+      "followrouting" -> c.follow_routing = yes_no(original, value)?
+
+      "applicationintent" -> {
+        c.intent = match value.lower().replace("-", "") {
+          "readonly" -> ReadOnly
+          "readwrite" -> ReadWrite
+          _ -> return Invalid("sqlserver: {original} must be read-only or read-write")
+        }
+      }
+
+      "authentication" -> {
+        c.ntlm = match value.lower().replace(" ", "") {
+          "sqlpassword", "sql" -> false
+          "ntlm" -> true
+          _ -> return Invalid("sqlserver: {original} must be sql or ntlm: for Microsoft Entra ID (Azure AD) give a token with `with_token`, and for Kerberos the messages with `with_login`")
+        }
+      }
+
+      "port" -> c.port = number(original, value, 1, 65535)?
+      "packetsize" -> c.packet_size = number(original, value, 512, 32767)?
+      "maxrow" -> c.max_row = number(original, value, 0, LONGEST)?
+      "maxanswer" -> c.max_answer = number(original, value, 0, LONGEST)?
+      "maxmessages" -> c.max_messages = number(original, value, 0, LONGEST)?
+
+      // Whole seconds, as every other driver reads them.
+      "connecttimeout" -> c.connect_timeout = 1000 * number(original, value, 0, 1_000_000)?
+      "querytimeout" -> c.query_timeout = 1000 * number(original, value, 0, 1_000_000)?
+      "browsertimeout" -> c.browser_timeout = 1000 * number(original, value, 0, 1_000_000)?
+      "pooltimeout" -> c.pool_timeout = 1000 * number(original, value, 0, 1_000_000)?
+      "maxage" -> c.max_age = 1000 * number(original, value, 0, 1_000_000)?
+
+      // What this package can't do is refused, and only then.
+      "trustservercertificate" -> refuse_yes(original, value, "BinX always checks the server's certificate. Give the authority that signed it with certificate=ca.pem, and its name with hostNameInCertificate when it isn't the host's")?
+      "integratedsecurity" -> refuse_yes(original, value, "this package doesn't take the account of whoever is logged in to the computer: give a user and a password (DOMAIN\\user for a Windows account), or your own Kerberos messages with `with_login`")?
+      "multipleactiveresultsets" -> refuse_yes(original, value, "one connection answers one question at a time here: use a pool")?
+      "columnencryption" -> refuse_yes(original, value, "Always Encrypted isn't in this package: BinX doesn't have the ciphers that it uses")?
+
+      // These change nothing here.
+      "persistsecurityinfo", "driver", "pooling" -> {}
+
+      "timeout" -> return Invalid("sqlserver: `{original}` means one thing for some drivers and another for others: write connect_timeout (to reach the server and log in) or query_timeout (for an answer), in seconds")
+      _ -> return Invalid("sqlserver: unknown setting {shown_name(original)} in the address (known: {KNOWN})")
+    }
+    c
+  }
+}
+
+// From a name to its addresses.
+type Finder {
+  find: fn(String) -> List[String]!
+}
+
+let LONGEST = 1_000_000_000_000
+
+let KNOWN = "server, port, user id, password, database, encrypt, certificate, server_certificate, certificate_fingerprint, hostNameInCertificate, clear_password, authentication, new_password, connect_timeout, query_timeout, browser_timeout, pool_timeout, max_age, max_row, max_answer, max_messages, packet_size, application_name, workstation, language, application_intent, failover_partner, multi_subnet_failover, follow_routing"
+
+/*
+  `encrypt=false` and `encrypt=optional` meant "only the login" for some drivers and
+  "nothing" for others: the address says which.
+*/
+private fn weaker(original: String, value: String) -> Config! {
+  Invalid("sqlserver: {original}={value} means one thing for some drivers and another for others: write login-only (only the login is encrypted) or no (nothing is)")
+}
+
+private fn yes_no(original: String, value: String) -> Bool! {
+  match value.lower() {
+    "yes", "true", "1", "sspi" -> true
+    "no", "false", "0", "disabled" -> false
+    _ -> Invalid("sqlserver: {original} must be yes or no")
+  }
+}
+
+private fn refuse_yes(original: String, value: String, why: String) -> ! {
+  if yes_no(original, value)? {
+    return Invalid("sqlserver: {original} can't be on: {why}")
+  }
+}
+
+private fn number(original: String, value: String, least: Int, most: Int) -> Int! {
+  let n = value.trim().to_int() ?? -1
+  if n < least or n > most {
+    return Invalid("sqlserver: {original} must be a whole number{most == LONGEST ? "" : " from {least} to {most}"}")
+  }
+  n
+}
+
+// An unknown setting's name, cut: when an address is written wrong it could be a piece
+// of the password.
+private fn shown_name(s: String) -> String {
+  let plain = s.len() <= 32 and s.len() > 0
+  for i in 0..s.len() {
+    let c = s.byte(i) | 32
+    if not plain or c != 32 and c != 127 and (c < 97 or c > 122) {
+      return "(its name isn't shown: it isn't plain letters)"
+    }
+  }
+  plain ? "\"{s}\"" : "(without a name)"
+}
+
+/*
+  The one name of a setting, from the ways that ADO.NET, ODBC, JDBC, Go and Rust write
+  it.
+*/
+fn setting_name(written: String) -> String {
+  let name = written.lower().replace(" ", "").replace("_", "").replace("-", "")
+  match name {
+    "server", "datasource", "address", "addr", "networkaddress", "host", "servername" -> "server"
+    "port", "portnumber" -> "port"
+    "instancename", "instance" -> "instance"
+    "userid", "uid", "user", "username" -> "user"
+    "password", "pwd" -> "password"
+    "database", "initialcatalog", "databasename" -> "database"
+    "encrypt", "encryption" -> "encrypt"
+    "ca", "certificate", "sslca", "trustservercertificateca" -> "certificate"
+    "clearpassword", "allowclearpassword" -> "clearpassword"
+    "appname", "app", "applicationname" -> "applicationname"
+    "workstationid", "workstation", "wsid" -> "workstation"
+    "language", "currentlanguage" -> "language"
+    "connecttimeout", "connectiontimeout", "logintimeout", "dialtimeout" -> "connecttimeout"
+    "querytimeout", "commandtimeout" -> "querytimeout"
+    "applicationintent", "intent" -> "applicationintent"
+    "multisubnetfailover", "multisubnet" -> "multisubnetfailover"
+    "integratedsecurity", "trustedconnection" -> "integratedsecurity"
+    "multipleactiveresultsets", "marsconnection" -> "multipleactiveresultsets"
+    "columnencryption", "columnencryptionsetting" -> "columnencryption"
+    _ -> name
+  }
+}

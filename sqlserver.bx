@@ -1,0 +1,51 @@
+/*
+  sqlserver: a client of Microsoft SQL Server and Azure SQL, written in BinX.
+
+    import sqlserver
+
+    fn main() -> ! {
+      let db = sqlserver.connect("sqlserver://app:secret@localhost/?database=shop&certificate=ca.pem")?
+
+      let city = "Montréal"
+      for row in db.query("select id, name from customers where city = {city}") {
+        print("{row.int("id") ?? 0}: {row.string("name") ?? "?"}")
+      }
+
+      db.close()
+    }
+
+  Values always travel apart from the SQL, so they can never change what a query does.
+  TLS is on, and the server's certificate is always checked. A connection serves one
+  process at a time; `sqlserver.pool` gives a connection that many processes share,
+  borrowing a real one for each call.
+
+  This file is the door: what people use. The code is in folders:
+
+    connection/      a connection, its address and settings, TLS, logging in, the SQL
+                     Browser, the server's errors, and Microsoft's TDS byte by byte
+    queries/         statements sent, and what the server answers; procedures,
+                     transactions, prepared statements, bulk loads, locks
+    rows/            rows, their columns and types, read as BinX values and written
+    pool/            one process lending connections to many, and shards: rows spread
+                     over several databases
+*/
+
+export connection.addresses.{Pair}
+export connection.browser.{Instance, instances}
+export connection.connections.{Conn, Live, Server, connect, settings, time_text}
+export connection.links.{Link}
+export connection.server_errors.{Message}
+export connection.settings.{Config, Encrypt, Finder, Intent, Listener, OwnLogin, TokenSource}
+export connection.tracing.{Tracer}
+export pool.pooling.{Ask, Waiter, pool}
+export pool.shards.{Shards, shards}
+export queries.answers.{Outcome, Result}
+export queries.bulk.{Bulk, BulkOptions}
+export queries.names.{identifier, identifiers}
+export queries.notices.{Notice}
+export queries.statements.{Statement}
+export queries.transactions.{Isolation, Status}
+export rows.blocks.{Block}
+export rows.columns.{Columns}
+export rows.rows.{Row}
+export rows.values.{Table, Type, Value, bit, blob, clock, date, datetime, datetime2, decimal, guid, int16, int32, integer, moment, money, null_of, null_value, real, table, text, tinyint, varchar, xml}
