@@ -70,7 +70,7 @@ fn test_as_odbc_and_jdbc_write_it() -> ! {
 }
 
 fn test_every_setting() -> ! {
-  let c = parse_url("server=db;user=DOM\\ana;pwd=x;database=shop;certificate=ca.pem;certificate_fingerprint=ab;new_password=y;query_timeout=5;browser_timeout=1;pool_timeout=2;max_age=60;max_row=1000;max_answer=2000;max_messages=3;packet_size=8192;workstation id=till;language=français;application_intent=ReadOnly;failover_partner=db2;multi_subnet_failover=yes;follow_routing=no;clear_password=no;authentication=ntlm")?
+  let c = parse_url("server=db;user=DOM\\ana;pwd=x;database=shop;certificate=ca.pem;certificate_fingerprint=ab;new_password=y;query_timeout=5;browser_timeout=1;pool_timeout=2;max_age=60;max_row=1000;max_answer=2000;max_messages=3;max_results=4;packet_size=8192;workstation id=till;language=français;application_intent=ReadOnly;failover_partner=db2;multi_subnet_failover=yes;follow_routing=no;clear_password=no;authentication=ntlm")?
   assert(c.ntlm)
   assert_eq(c.ca, "ca.pem")
   assert_eq(c.fingerprint, "ab")
@@ -82,6 +82,7 @@ fn test_every_setting() -> ! {
   assert_eq(c.max_row, 1000)
   assert_eq(c.max_answer, 2000)
   assert_eq(c.max_messages, 3)
+  assert_eq(c.max_results, 4)
   assert_eq(c.packet_size, 8192)
   assert_eq(c.workstation, "till")
   assert_eq(c.language, "français")

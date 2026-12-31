@@ -5,7 +5,7 @@
 
 import connection.connections.{Conn}
 import connection.deadlines.{after}
-import connection.packets.{ANSWER, Incoming, garbled}
+import connection.packets.{ANSWER, Incoming, garbled, too_large}
 import connection.reading.{Look}
 import connection.server_errors.{Message, server_error}
 import connection.tokens.{DONE_MORE, DONE_STOPPED, Outgoing}
@@ -105,6 +105,9 @@ type Taker {
 // The errors of one answer that are kept: one statement can give one for each row.
 let MOST_ERRORS = 100
 
+// The most parameters of a procedure, in SQL Server.
+let MOST_OUTPUTS = 2100
+
 /*
   An answer being read. Its errors are given at the end: what the server sends after one
   is read too, so that the next answer isn't taken for this one's.
@@ -127,6 +130,11 @@ type Reader {
   private open: Bool = false
   private final: Bool = false
 
+  // The values kept so far. Each takes 8 bytes here for its place, also a NULL that took
+  // one bit on the way: they count for max_answer.
+  private kept: Int = 0
+  private given: Int = 0
+
   var fn read(self) -> ! {
     while true {
       self.wire.gather(1)?
@@ -142,6 +150,10 @@ type Reader {
 
         Header(list) -> {
           self.end_result()
+          let most = self.conn.cfg.max_results
+          if most > 0 and self.out.results.len() >= most {
+            return Unavailable("sqlserver: the answer has more results than max_results allows ({most}): ask for less at a time, or raise max_results", {"limit": "max_results"})
+          }
           self.cols = columns_of(list)
           self.open = self.cols.count > 0
         }
@@ -169,7 +181,13 @@ type Reader {
           }
         }
         Returned(status) -> self.out.status = status
-        Output(o) -> self.out.add_output(o)
+        Output(o) -> {
+          self.given += 1
+          if self.given > MOST_OUTPUTS {
+            return garbled("more outputs than a procedure has")
+          }
+          self.out.add_output(o)
+        }
         Change(kind, data) -> self.change(kind, data)?
         Other, Features(_) -> {}
         _ -> return garbled("a login's message in the answer to a query")
@@ -206,7 +224,14 @@ type Reader {
       if got.at.len() > 0 {
         let b = Block(self.cols, data, got.at)
         match self.taker {
-          none -> self.blocks.push(b)
+          none -> {
+            self.kept += got.at.len()
+            let most = self.wire.most
+            if most > 0 and self.wire.total + 8 * self.kept > most {
+              return too_large(most)
+            }
+            self.blocks.push(b)
+          }
           some(t) -> {
             let take = t.take
             take(b)?

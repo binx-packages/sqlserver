@@ -1,0 +1,12 @@
+[package]
+name = "interop"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tiberius = { version = "0.12.3", default-features = false, features = ["tds73", "rustls", "chrono", "rust_decimal"] }
+tokio = { version = "1", features = ["net", "rt", "macros", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+
+[profile.release]
+debug = false

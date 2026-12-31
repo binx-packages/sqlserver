@@ -1,0 +1,270 @@
+/*
+  A pool: lending, cleaning between two users of a connection, and what goes wrong.
+*/
+
+import process
+import shared
+import sqlserver
+import time
+import tests.pretend.{ACCOUNT, Rules, start}
+
+private fn why[T](got: T!) -> String {
+  match got {
+    ok(_) -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+fn test_many_processes_share_a_few_connections() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool(p.address(), 3)?
+  let done: Channel[Int] = channel(20)
+  for i in 0..20 {
+    spawn ask(db, i, done)
+  }
+  var sum = 0
+  for _ in 0..20 {
+    sum += done.receive() ?? 0
+  }
+  assert_eq(sum, 190)
+  assert(p.ear.times("connected") <= 3)
+  assert_eq(p.ear.times("wrong"), 0)
+  db.close()
+  assert(why(db.query("numbers 1")).contains("pool is closed"))
+  p.stop()
+}
+
+private fn ask(db: sqlserver.Conn, i: Int, done: Channel[Int]) {
+  let row = db.one("select {i} as n") catch e { panic(e.message) }
+  done.send(row.int("n") ?? -1000)
+}
+
+// The server cleans the session with the next user's first message (RESETCONNECTION).
+fn test_each_user_gets_a_clean_session() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.settings(p.address())?.with_start("set lock_timeout 5000").pool(1)?
+  assert_eq(p.ear.times("sql set lock_timeout 5000"), 1)
+  let _ = db.query("numbers 1")?
+  assert_eq(p.ear.times("reset"), 0)
+  let _ = db.query("numbers 2")?
+  assert_eq(p.ear.times("reset"), 1)
+  // The program's own settings go again, before the question.
+  assert_eq(p.ear.times("sql set lock_timeout 5000"), 2)
+  let said = p.ear.all()
+  assert_eq(said[said.len() - 3], "reset")
+  assert_eq(said[said.len() - 1], "sql numbers 2")
+  db.close()
+  p.stop()
+}
+
+fn test_a_transaction_on_a_pool() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool(p.address(), 2)?
+  let n = db.transaction(fn(tx) -> Int! {
+    let _ = tx.run("update orders")?
+    7
+  })?
+  assert_eq(n, 7)
+  assert_eq(p.ear.each("transaction "), ["5 0", "7 0"])
+
+  // One left open is undone when its connection comes back.
+  let mine = db.acquire()?
+  mine.begin()?
+  let _ = mine.run("update orders")?
+  mine.close()
+  let _ = db.query("numbers 1")?
+  assert_eq(p.ear.each("transaction "), ["5 0", "7 0", "5 0", "8 0"])
+
+  for said in [whyless(db.begin()), whyless(db.savepoint("a")), why(db.cancel())] {
+    assert(said.contains("db.acquire()"))
+  }
+  assert_eq(db.status().text(), "idle")
+  assert_eq(p.ear.times("wrong"), 0)
+  db.close()
+  p.stop()
+}
+
+private fn whyless(got: !) -> String {
+  match got {
+    ok -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+fn test_nobody_waits_for_ever() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool("{p.address()};pool_timeout=1", 1)?
+  let mine = db.acquire()?
+  let began = time.now_ms()
+  assert(why(db.query("numbers 1")).contains("pool_timeout"))
+  assert(time.now_ms() - began < 3000)
+  mine.close()
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  // Closed twice is closed.
+  mine.close()
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  db.close()
+  p.stop()
+}
+
+// A process that stops with a connection: the pool closes it, and opens another.
+fn test_a_process_that_crashes_with_a_connection() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool(p.address(), 1)?
+  let ready: Channel[Bool] = channel(1)
+  let who = spawn hold(db, ready)
+  let _ = ready.receive()
+  who.stop()
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  assert_eq(p.ear.times("connected"), 2)
+  db.close()
+  p.stop()
+}
+
+private fn hold(db: sqlserver.Conn, ready: Channel[Bool]) {
+  let c = db.acquire() catch e { panic(e.message) }
+  ready.send(true)
+  time.sleep(60_000)
+  c.close()
+}
+
+fn test_broken_connections_are_replaced() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool(p.address(), 1)?
+  assert(why(db.query("trick token")).contains("isn't right"))
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  assert_eq(p.ear.times("connected"), 2)
+
+  // An error of the statement breaks nothing.
+  assert(why(db.query("fail 102 15 no")).contains("[102]"))
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  assert_eq(p.ear.times("connected"), 2)
+
+  // The server went away meanwhile: found before the question goes.
+  assert(why(db.with_timeout(100).query("trick drop")) != "it worked")
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  db.close()
+  p.stop()
+}
+
+fn test_old_connections_are_replaced() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool("{p.address()};max_age=1", 1)?
+  let _ = db.query("numbers 1")?
+  assert_eq(p.ear.times("connected"), 1)
+  time.sleep(1100)
+  let _ = db.query("numbers 1")?
+  let _ = db.query("numbers 1")?
+  assert_eq(p.ear.times("connected"), 2)
+  db.close()
+  p.stop()
+}
+
+fn test_a_server_that_does_not_open_more() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool(p.address(), 2)?
+  let mine = db.acquire()?
+  p.stop()
+  // The second can't open: whoever waits hears why.
+  assert(why(db.query("numbers 1")).starts_with("sqlserver: "))
+  assert_eq(mine.query("numbers 1")?.len(), 1)
+  db.close()
+  // Lent when the pool closed: closed when it comes back.
+  mine.close()
+  time.sleep(100)
+  assert_eq(p.ear.times("connected"), 1)
+}
+
+fn test_a_pool_that_cannot_be() -> ! {
+  let p = start(Rules())?
+  assert(why(sqlserver.pool(p.address(), 0)).contains("at least 1"))
+  assert(why(sqlserver.pool("nothing", 1)).contains("must look like"))
+  let c = p.connect()?
+  assert(why(c.acquire()).contains("from a pool"))
+  c.close()
+  // A start that the server refuses.
+  let bad = sqlserver.settings(p.address())?.with_start("fail 102 15 no")
+  assert(why(bad.pool(1)).contains("[102]"))
+  p.stop()
+}
+
+// What the pool does by itself isn't the program's: neither traced, nor told of changes.
+fn test_what_a_pool_does_alone_is_not_traced() -> ! {
+  let p = start(Rules())?
+  let count = shared.number(0)
+  let db = sqlserver.pool(p.address(), 1)?.traced(fn(_a) {
+    count.add(1)
+    ""
+  }, fn(_t, _a) {})
+  let _ = db.query("numbers 1")?
+  let _ = db.query("numbers 1")?
+  assert_eq(count.get(), 2)
+  db.close()
+  p.stop()
+}
+
+// Everything that takes one connection, on a pool.
+fn test_the_other_calls_on_a_pool() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool(p.address(), 1)?
+  assert_eq(db.call("nothing", [])?.status ?? 5, 0)
+  assert_eq(db.with_lock("reports", 100, fn(_c) => 3)?, 3)
+  assert_eq(db.run_script("update a\ngo\nupdate b")?, 4)
+  assert(why(db.lock("reports", 100)).contains("db.acquire()"))
+  assert(whyless(db.unlock("reports")).contains("db.acquire()"))
+  assert(why(db.prepare("select 1")).contains("db.acquire()"))
+  assert_eq(db.bulk("dbo.orders", ["id"], [[sqlserver.integer(1)]])?, 1)
+  assert(why(db.bulk("dbo.orders", ["id"], [[sqlserver.text("x")]])).contains("row 1"))
+  assert(why(db.bulk("missing", ["id"], [])).contains("[208]"))
+  assert(why(db.bulk("dbo.orders", ["id"], thirteen())).contains("[2627]"))
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  db.ping()?
+
+  // An acquired connection stays its owner's after a load.
+  let mine = db.acquire()?
+  assert_eq(mine.bulk("dbo.orders", ["id"], [[sqlserver.integer(1)]])?, 1)
+  assert_eq(mine.query("numbers 1")?.len(), 1)
+  var left = mine.bulk_into("dbo.orders", ["id"], sqlserver.BulkOptions())?
+  left.stop()
+  left.stop()
+  mine.close()
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  db.close()
+  p.stop()
+}
+
+// A load that the pretend server refuses.
+private fn thirteen() -> List[List[sqlserver.Value]] {
+  var out: List[List[sqlserver.Value]] = []
+  for i in 0..13 {
+    out.push([sqlserver.integer(i)])
+  }
+  out
+}
+
+// ================================================================ shards
+
+fn test_rows_over_several_databases() -> ! {
+  let a = start(Rules())?
+  let b = start(Rules())?
+  let db = sqlserver.shards([a.address(), b.address()], 2)?
+  let again = sqlserver.shards([b.address(), a.address()], 2)?
+  var seen: Map[String, Int] = {}
+  for i in 0..100 {
+    let key = "customer {i}"
+    assert_eq(db.shard_of(key), again.shard_of(key))
+    seen[db.shard_of(key)] = (seen[db.shard_of(key)] ?? 0) + 1
+    let _ = db.on(key).query("numbers 1")?
+  }
+  assert_eq(seen.len(), 2)
+  assert_eq(db.all().len(), 2)
+  db.close()
+  again.close()
+
+  assert(why(sqlserver.shards([], 2)).contains("at least one"))
+  assert(why(sqlserver.shards([a.address(), a.address()], 2)).contains("twice"))
+  assert(why(sqlserver.shards([a.address(), "nothing"], 2)).contains("must look like"))
+  assert(why(sqlserver.shards([a.address(), "Server=localhost\\X,27099;{ACCOUNT}"], 2)).starts_with("sqlserver: "))
+  a.stop()
+  b.stop()
+}

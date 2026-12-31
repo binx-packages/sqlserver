@@ -665,6 +665,10 @@ type Session {
         w.byte(0x79)
         w.int32((wanted == "taken" ? -1 : (wanted == "deadlock" ? -3 : (wanted == "wrong" ? -999 : 0))) & 0xFFFF_FFFF)
       }
+      "[sp_releaseapplock]" -> {
+        w.byte(0x79)
+        w.int32(given[0].text() == "not mine" ? 0xFFFF_FC19 : 0)
+      }
       "[dbo].[close_order]" -> {
         w.bytes(columns([number_column("id")]))
         w.bytes(octets([0xD1, 4, 7, 0, 0, 0]))
@@ -743,6 +747,15 @@ type Session {
       return true
     }
 
+    if text.lower().starts_with("select top 0 * from") or text.starts_with("select * from") {
+      // How other clients ask for a table's columns before a load.
+      let few = "select top (0) [id], [big], [float], [city]"
+      w.bytes(columns(target_columns(first == "select" and text.contains("FMTONLY") ? "{few}, [cents], [old_time], [flag] from x" : "{few} from x")))
+      w.bytes(done(0x10, 0xC1, 0))
+      self.send(w.done())
+      return true
+    }
+
     if text.starts_with("select top (0)") {
       self.target = text
       let missing = text.contains("[missing]")
@@ -758,8 +771,8 @@ type Session {
         return true
       }
 
-      "types" -> {
-        w.bytes(every_type())
+      "types", "types_plain" -> {
+        w.bytes(every_type(first == "types"))
         w.bytes(done(0x10, 0xC1, 1))
       }
 
@@ -793,6 +806,47 @@ type Session {
       "forget" -> {
         self.statements = self.statements.map(fn(_s) => "")
         w.bytes(done(0, 0, 0))
+      }
+
+      "results" -> {
+        for i in 0..words[1].to_int() ?? 0 {
+          w.bytes(columns([number_column("a")]))
+          w.bytes(done(0x11, 0xC1, 0))
+        }
+        w.bytes(done(0, 0, 0))
+      }
+
+      "outputs" -> {
+        for i in 0..words[1].to_int() ?? 0 {
+          w.bytes(octets([0xAC, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x26, 4, 4, 1, 0, 0, 0]))
+        }
+        w.bytes(done(0, 0, 0))
+      }
+
+      "nulls" -> {
+        // Rows of a hundred columns, all NULL: 14 bytes each.
+        var list: List[Bytes] = []
+        for i in 0..100 {
+          list.push(number_column("a"))
+        }
+        w.bytes(columns(list))
+        for i in 0..words[1].to_int() ?? 0 {
+          w.byte(0xD2)
+          w.bytes(octets([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15]))
+        }
+        w.bytes(done(0x10, 0xC1, 0))
+      }
+
+      "wide" -> {
+        // One row of so many bytes.
+        w.bytes(columns([column("v", octets([0xA5, 255, 255]))]))
+        w.byte(0xD1)
+        let size = words[1].to_int() ?? 0
+        w.int64(size)
+        w.int32(size)
+        w.bytes("x".repeat(size).to_bytes())
+        w.int32(0)
+        w.bytes(done(0x10, 0xC1, 1))
       }
 
       "print" -> {
@@ -833,11 +887,12 @@ type Session {
       }
 
       "late" -> {
-        // The answer and the stop cross on the way: both arrive.
-        self.send(done(0, 0, 0))
+        // The answer and the stop cross on the way: the answer comes whole, and then the
+        // server's word that it stopped.
         let next = self.message()
         match next {
-          some(m) -> {
+          some(_) -> {
+            self.send(done(0, 0, 0))
             self.send(done(0x20, 0, 0))
             return true
           }
@@ -862,7 +917,7 @@ type Session {
       }
 
       "trick" -> {
-        self.lie(words[1])
+        self.lie(given.len() > 0 ? given[0].text() : words[1])
         return false
       }
 
@@ -1323,7 +1378,7 @@ fn columns(list: List[Bytes]) -> Bytes {
 fn column(name: String, info: Bytes) -> Bytes {
   var w = Writer()
   w.int32(0)
-  w.int16(1)
+  w.int16(9)
   w.bytes(info)
   w.short_text(name)
   w.done()
@@ -1491,8 +1546,8 @@ private fn target_columns(sql: String) -> List[Bytes] {
   out
 }
 
-// A row with every type; the bytes were made apart, with Python's struct and datetime.
-private fn every_type() -> Bytes {
+// A row with every type (`all`: also those that not every client reads); the bytes were made apart, with Python's struct and datetime.
+private fn every_type(all: Bool) -> Bytes {
   let latin = COLLATION()
   var list: List[Bytes] = []
   var row = Writer()
@@ -1530,6 +1585,9 @@ private fn every_type() -> Bytes {
     ["untyped", "1f", ""],
     ["place", "f0ffff00000000 00".replace(" ", ""), "0200000000000000" + "02000000" + "0102" + "00000000"],
   ] {
+    if not all and (t[0] == "variant" or t[0] == "untyped" or t[0] == "place") {
+      continue
+    }
     list.push(column(t[0], unhex(t[1])))
     row.bytes(unhex(t[2]))
   }

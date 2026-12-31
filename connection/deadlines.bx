@@ -15,3 +15,7 @@ fn left_until(deadline: Int) -> Int {
   let left = deadline - time.now_ms()
   if left > 1 { left } else { 1 }
 }
+
+fn passed(deadline: Int) -> Bool {
+  deadline > 0 and time.now_ms() > deadline
+}

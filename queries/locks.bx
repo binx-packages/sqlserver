@@ -11,10 +11,7 @@ extend Conn {
   // false when somebody else still has it. It's this connection's until `unlock`, or until
   // it closes.
   fn lock(self, name: String, ms: Int) -> Bool! {
-    match self.link {
-      Pooled(_) -> return Invalid("sqlserver: a lock belongs to one connection: use db.with_lock(...), or take one with db.acquire()")
-      _ -> {}
-    }
+    self.of_one_connection()?
 
     // The answer comes after the wait.
     let limit = self.cfg.query_timeout
@@ -34,7 +31,18 @@ extend Conn {
   }
 
   fn unlock(self, name: String) -> ! {
-    let _ = self.call("sp_releaseapplock", [text(name).named("Resource"), text("Session").named("LockOwner")])?
+    self.of_one_connection()?
+    let called = self.call("sp_releaseapplock", [text(name).named("Resource"), text("Session").named("LockOwner")])?
+    if (called.status ?? 0) < 0 {
+      return Failed("sqlserver: this connection doesn't have the lock")
+    }
+  }
+
+  private fn of_one_connection(self) -> ! {
+    match self.link {
+      Pooled(_) -> return Invalid("sqlserver: a lock belongs to one connection: use db.with_lock(...), or take one with db.acquire()")
+      _ -> {}
+    }
   }
 
   // Runs `work` while holding the lock. Conflict when it isn't free within `ms`.

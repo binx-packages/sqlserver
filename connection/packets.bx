@@ -135,7 +135,7 @@ type Incoming {
         self.raw = self.raw.slice(from, self.raw.len())
       }
       if self.most > 0 and self.total > self.most {
-        return Unavailable("sqlserver: the answer is larger than max_answer allows ({self.most} bytes): ask for less, read it with `each`, or raise max_answer", {"limit": "max_answer"})
+        return too_large(self.most)
       }
 
       if not self.ended and out.len() < wanted {
@@ -163,6 +163,11 @@ type Incoming {
       return garbled("an answer ended in the middle of something")
     }
   }
+}
+
+// `most` bytes is all that one answer may take.
+fn too_large(most: Int) -> Error {
+  Unavailable("sqlserver: the answer is larger than max_answer allows ({most} bytes): ask for less, read it with `each`, or raise max_answer", {"limit": "max_answer"})
 }
 
 // What a server says makes no sense: nothing after it can be trusted.

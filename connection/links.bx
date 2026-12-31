@@ -5,7 +5,7 @@
 
 import net
 import tls
-import connection.deadlines.{left_until}
+import connection.deadlines.{left_until, passed}
 import pool.pooling.{Ask}
 
 enum Link {
@@ -44,13 +44,17 @@ enum Link {
   // The next bytes from the server: none when it closed the connection.
   // Unavailable once `deadline` passed.
   fn recv(self, deadline: Int) -> Bytes?! {
+    if passed(deadline) {
+      // Also when bytes are there: a server that never ends would have them always.
+      return late()
+    }
     let got: Bytes?! = match self {
       Plain(c) -> deadline > 0 ? c.read_bytes_within(left_until(deadline)) : c.read_bytes()
       Secure(c) -> deadline > 0 ? c.read_bytes_within(left_until(deadline)) : c.read_bytes()
       Pooled(_) -> none
     }
     got catch _ {
-      return Unavailable("sqlserver: no answer in time", {"timeout": "yes"})
+      return late()
     }
   }
 
@@ -85,4 +89,8 @@ enum Link {
       Pooled(_) -> {}
     }
   }
+}
+
+private fn late() -> Error {
+  Unavailable("sqlserver: no answer in time", {"timeout": "yes"})
 }

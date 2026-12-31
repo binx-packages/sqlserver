@@ -112,10 +112,12 @@ type Config {
   // How long a pool uses one connection.
   max_age: Int = 0
 
-  // Bytes: one row, one whole answer. And how many messages of an answer are kept.
+  // Bytes: one row, one whole answer. How many messages of an answer are kept, and how
+  // many results it may have.
   max_row: Int = 67_108_864
   max_answer: Int = 268_435_456
   max_messages: Int = 1000
+  max_results: Int = 10_000
 
   // SQL for each new connection, and each time that a pool lends one.
   start: String = ""
@@ -252,6 +254,7 @@ type Config {
       "maxrow" -> c.max_row = number(original, value, 0, LONGEST)?
       "maxanswer" -> c.max_answer = number(original, value, 0, LONGEST)?
       "maxmessages" -> c.max_messages = number(original, value, 0, LONGEST)?
+      "maxresults" -> c.max_results = number(original, value, 0, LONGEST)?
 
       // Whole seconds, as every other driver reads them.
       "connecttimeout" -> c.connect_timeout = 1000 * number(original, value, 0, 1_000_000)?
@@ -283,7 +286,7 @@ type Finder {
 
 let LONGEST = 1_000_000_000_000
 
-let KNOWN = "server, port, user id, password, database, encrypt, certificate, server_certificate, certificate_fingerprint, hostNameInCertificate, clear_password, authentication, new_password, connect_timeout, query_timeout, browser_timeout, pool_timeout, max_age, max_row, max_answer, max_messages, packet_size, application_name, workstation, language, application_intent, failover_partner, multi_subnet_failover, follow_routing"
+let KNOWN = "server, port, user id, password, database, encrypt, certificate, server_certificate, certificate_fingerprint, hostNameInCertificate, clear_password, authentication, new_password, connect_timeout, query_timeout, browser_timeout, pool_timeout, max_age, max_row, max_answer, max_messages, max_results, packet_size, application_name, workstation, language, application_intent, failover_partner, multi_subnet_failover, follow_routing"
 
 /*
   `encrypt=false` and `encrypt=optional` meant "only the login" for some drivers and

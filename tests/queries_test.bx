@@ -508,6 +508,7 @@ fn test_locks() -> ! {
   assert(db.lock("reports", 100)?)
   assert_eq(p.ear.last("call "), "[sp_getapplock] Resource=reports,LockMode=Exclusive,LockOwner=Session,LockTimeout=100")
   db.unlock("reports")?
+  assert(whyless(db.unlock("not mine")).contains("doesn't have the lock"))
   assert(not db.lock("taken", 0)?)
   assert(why(db.lock("deadlock", 0)).contains("deadlock"))
   assert(why(db.lock("wrong", 0)).contains("-999"))

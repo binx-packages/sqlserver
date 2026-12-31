@@ -1,0 +1,111 @@
+/*
+  Loading many rows at once: what is sent comes back as an answer, read by the same
+  code that reads the server's.
+*/
+
+import sqlserver
+import time
+import connection.writing.{octets}
+import tests.pretend.{Rules, start}
+
+private fn why[T](got: T!) -> String {
+  match got {
+    ok(_) -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+fn test_every_type_of_column() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let t = time.date_time(2026, 12, 31, 13, 45, 0)
+  let columns = ["id", "flag", "tiny", "small", "big", "real", "float", "cents", "small_cents", "minute", "old_time", "code", "doc", "old_text", "photo", "place", "city"]
+  let n = db.bulk("dbo.orders", columns, [
+    [
+      sqlserver.integer(5), sqlserver.bit(true), sqlserver.integer(200), sqlserver.integer(-7), sqlserver.integer(9_000_000_000),
+      sqlserver.real(1.5), sqlserver.real(2.5), sqlserver.decimal(19.99), sqlserver.decimal(-1.5), sqlserver.moment(t),
+      sqlserver.moment(t), sqlserver.text("café"), sqlserver.text("<a/>"), sqlserver.text("long é"), sqlserver.blob(octets([1, 2])),
+      sqlserver.blob(octets([3])), sqlserver.text("Québec 雪"),
+    ],
+  ])?
+  assert_eq(n, 1)
+  assert_eq(p.ear.times("wrong"), 0)
+  assert_eq(p.ear.last("sql insert bulk "), "[dbo].[orders] ([id] int, [flag] bit, [tiny] tinyint, [small] smallint, [big] bigint, [real] real, [float] float, [cents] money, [small_cents] smallmoney, [minute] smalldatetime, [old_time] datetime, [code] varchar(20), [doc] nvarchar(max), [old_text] varchar(max), [photo] varbinary(max), [place] varbinary(max), [city] nvarchar(50))")
+
+  let row = db.one("loaded")?
+  for pair in [
+    ["id", "5"], ["flag", "1"], ["tiny", "200"], ["small", "-7"], ["big", "9000000000"], ["real", "1.5"], ["float", "2.5"],
+    ["cents", "19.9900"], ["small_cents", "-1.5000"], ["minute", "2026-12-31 13:45:00"], ["old_time", "2026-12-31 13:45:00.000"],
+    ["code", "café"], ["doc", "<a/>"], ["old_text", "long é"], ["city", "Québec 雪"],
+  ] {
+    assert_eq(row.string(pair[0]) ?? "NULL", pair[1])
+  }
+  assert_eq((row.bytes("photo") ?? octets([])).hex(), "0102")
+  assert_eq((row.bytes("place") ?? octets([])).hex(), "03")
+  db.close()
+  p.stop()
+}
+
+fn test_many_rows_in_pieces() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  var load = db.bulk_into("orders", ["id", "city"], sqlserver.BulkOptions(
+    check_constraints: true, fire_triggers: true, keep_nulls: true, keep_identity: true, table_lock: true, rows: 5000, kilobytes: 64, order: ["id"],
+  ))?
+  assert(p.ear.last("sql insert bulk ").ends_with(" with (check_constraints, fire_triggers, keep_nulls, keep_identity, tablock, rows_per_batch = 5000, kilobytes_per_batch = 64, order ([id] asc))"))
+  for i in 0..5 {
+    var rows: List[List[sqlserver.Value]] = []
+    for j in 0..1000 {
+      rows.push([sqlserver.integer(1000 * i + j), j % 2 == 0 ? sqlserver.null_value() : sqlserver.text("Laval")])
+    }
+    load.add(rows)?
+  }
+  // Another question can't come in the middle.
+  assert(why(db.query("numbers 1")).contains("in the middle of another question"))
+  assert_eq(load.done()?, 5000)
+  // MS-TDS: the client's rows end with a DONE, all zeros.
+  assert_eq(p.ear.last("load "), "5000 rows, end fd{"00".repeat(12)}")
+
+  let rows = db.query("loaded")?
+  assert_eq(rows.len(), 5000)
+  assert_eq(rows[4999].int("id") ?? 0, 4999)
+  assert_eq(rows[4998].string("city"), none)
+  assert_eq(rows[4999].string("city") ?? "", "Laval")
+
+  let again: Int! = load.done()
+  assert(why(again).contains("this load ended"))
+  match load.add([]) {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("this load ended"))
+  }
+  assert_eq(db.bulk("orders", ["id"], [])?, 0)
+  db.close()
+  p.stop()
+}
+
+fn test_loads_that_cannot_be() -> ! {
+  let p = start(Rules())?
+  let one = [[sqlserver.integer(1)]]
+  let try_it = fn(table: String, columns: List[String], rows: List[List[sqlserver.Value]]) -> String {
+    let db = p.connect() catch e { return e.message }
+    let out = why(db.bulk(table, columns, rows))
+    db.close()
+    out
+  }
+  assert(try_it("orders", [], one).contains("names of its columns"))
+  assert(try_it("orders; drop table x", ["id"], one).contains("sqlserver: "))
+  assert(try_it("orders", [""], one).contains("1 to 128"))
+  assert(try_it("orders", ["any"], one).contains("sql_variant"))
+  assert(try_it("orders", ["id", "city"], one).contains("has 1 values, and 2 columns"))
+  assert(try_it("orders", ["id"], [[sqlserver.integer(1)], [sqlserver.text("x")]]).contains("(row 2, column \"id\")"))
+  assert(try_it("orders", ["id"], [[sqlserver.null_value()]]).contains("takes no NULL"))
+
+  // A column's name that would close the brackets.
+  let db = p.connect()?
+  let odd = db.bulk("orders", ["a]) ; drop table x --"], [[sqlserver.text("x")]])
+  assert(why(odd) == "it worked")
+  assert(p.ear.last("sql insert bulk ").contains("([a]]) ; drop table x --] nvarchar(50))"))
+  assert(why(db.bulk_into("orders", ["id"], sqlserver.BulkOptions(order: ["a\0"]))).contains("control"))
+  db.close()
+  p.stop()
+}

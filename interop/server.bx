@@ -1,0 +1,17 @@
+/*
+  The pretend server of the tests, for the clients of other languages: run.sh starts it.
+  Port 27050 has TLS 1.2 inside SQL Server's packets, 27051 TLS from the first byte.
+*/
+
+import time
+import tests.pretend.{Rules, start}
+
+fn main() -> ! {
+  let _ = start(Rules(port: 27050))?
+  let _ = start(Rules(port: 27051, strict: true))?
+  let first = start(Rules(port: 27052, route: "localhost|27050"))?
+  let _ = start(Rules(port: 27053, windows: true, user: "MTL\\ana"))?
+  let _ = start(Rules(port: 27054, token: "given", password: "tok.en"))?
+  print("ready {first.port}")
+  time.sleep(600_000)
+}

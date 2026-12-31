@@ -1,0 +1,237 @@
+/*
+  Servers that lie, never end, say nothing, or repeat secrets; the limits; and stopping
+  what runs. After each, the connection either works, or is known to be closed.
+*/
+
+import shared
+import sqlserver
+import time
+import connection.writing.{octets}
+import tests.pretend.{Rules, start}
+
+private fn why[T](got: T!) -> String {
+  match got {
+    ok(_) -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ nonsense
+
+fn test_answers_that_make_no_sense() -> ! {
+  let p = start(Rules())?
+  for t in [
+    ["token", "isn't right"],
+    ["not-an-answer", "isn't a packet of an answer"],
+    ["short-packet", "isn't a packet of an answer"],
+    ["rows-first", "rows without columns"],
+    ["no-end", "an answer without an end"],
+    ["nothing", "an answer without an end"],
+    ["after-end", "something after the end"],
+    ["after-message", "something after the end"],
+    ["type", "isn't right"],
+    ["int-size", "isn't right"],
+    ["time-digits", "isn't right"],
+    ["decimal-digits", "isn't right"],
+    ["value-size", "a row's lengths"],
+    ["value-other-size", "a row's lengths"],
+    ["half-row", "in the middle of something"],
+    ["half-columns", "isn't right"],
+    ["variant", "a row's lengths"],
+    ["long-message", "isn't right"],
+    ["cut-message", "isn't right"],
+    ["feature", "isn't right"],
+    ["login", "a login's message"],
+    ["welcome", "isn't right"],
+    ["output-type", "isn't right"],
+    ["output-size", "isn't right"],
+    ["transaction", "a transaction's number"],
+    ["drop", "closed the connection"],
+    ["fatal", "[596]"],
+  ] {
+    let db = p.connect()?
+    let said = why(db.query("trick {t[0]}"))
+    if not said.contains(t[1]) {
+      panic("{t[0]}: {said}")
+    }
+    // Nothing more is read from that connection.
+    assert(why(db.query("numbers 1")).starts_with("sqlserver: "))
+    assert(why(db.query("numbers 1")) != "it worked")
+    db.close()
+  }
+  p.stop()
+}
+
+// ================================================================ limits
+
+fn test_the_largest_row() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.connect("{p.address()};max_row=100000")?
+  assert_eq((db.one("wide 90000")?.bytes("v") ?? octets([])).len(), 90_000)
+  match db.one("wide 300000") {
+    ok(_) -> assert(false)
+    err(e) -> {
+      assert(e.message.contains("max_row allows (100000 bytes)"))
+      assert_eq(e.fields["limit"] ?? "", "max_row")
+    }
+  }
+  // It was told to stop, and goes on.
+  assert_eq(db.query("numbers 5")?.len(), 5)
+  assert_eq(p.ear.times("stop"), 1)
+
+  // One that says it has 2 GB is stopped as early.
+  assert(why(db.query("trick pieces")).contains("max_row"))
+  db.close()
+  p.stop()
+}
+
+fn test_the_largest_answer() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.connect("{p.address()};max_answer=200000")?
+  assert(why(db.query("endless")).contains("max_answer allows (200000 bytes)"))
+  assert_eq(db.query("numbers 5")?.len(), 5)
+  assert(why(db.query("numbers 20000")).contains("max_answer"))
+  assert_eq(db.query("numbers 5")?.len(), 5)
+
+  // Values that take a bit each on the way count for the place they take here.
+  assert(why(db.query("nulls 5000")).contains("max_answer"))
+  assert_eq(db.query("nulls 100")?.len(), 100)
+
+  // One by one there's no such limit.
+  let rows = shared.number(0)
+  db.each("numbers 20000", [], fn(_row) {
+    rows.add(1)
+  })?
+  assert_eq(rows.get(), 20_000)
+  db.close()
+  p.stop()
+}
+
+fn test_the_most_results() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.connect("{p.address()};max_results=50")?
+  assert_eq(db.results("results 50")?.results.len(), 50)
+  assert(why(db.results("results 51")).contains("max_results allows (50)"))
+  assert_eq(db.query("numbers 5")?.len(), 5)
+  assert(why(db.results("outputs 2101")).contains("more outputs"))
+  db.close()
+  p.stop()
+}
+
+// ================================================================ time
+
+fn test_the_time_limit() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let quick = db.with_timeout(300)
+  let began = time.now_ms()
+  match quick.query("wait") {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+  assert(time.now_ms() - began < 2000)
+  assert_eq(p.ear.last("stop "), "6")
+  // The server stopped it, and the connection is as good as before.
+  assert_eq(db.query("numbers 5")?.len(), 5)
+
+  // Endless rows end there too.
+  assert(why(db.with_timeout(300).results("endless")) != "it worked")
+  assert_eq(db.query("numbers 5")?.len(), 5)
+  db.close()
+  p.stop()
+}
+
+// A server that doesn't even stop: the connection ends, five seconds later at most.
+fn test_a_server_that_does_not_stop() -> ! {
+  let p = start(Rules())?
+  for lie in ["silence", "deaf-junk", "deaf-drop", "stop-and-more"] {
+    let db = p.connect()?
+    let began = time.now_ms()
+    assert(why(db.with_timeout(200).query("trick {lie}")) != "it worked")
+    assert(time.now_ms() - began < 8000)
+    assert(why(db.query("numbers 1")) != "it worked")
+    db.close()
+  }
+  p.stop()
+}
+
+fn test_endless_rows_that_go_on_after_the_stop() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let began = time.now_ms()
+  assert(why(db.with_timeout(200).query("endless deaf")) != "it worked")
+  assert(time.now_ms() - began < 8000)
+  assert(why(db.query("numbers 1")) != "it worked")
+  p.stop()
+}
+
+// ================================================================ cancel
+
+fn test_a_statement_stopped_from_another_process() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  assert(not db.cancel()?)
+
+  spawn stop_soon(db)
+  match db.query("wait") {
+    ok(_) -> assert(false)
+    err(e) -> {
+      assert(e.message.contains("was stopped before its end"))
+      assert_eq(e.fields["cancelled"] ?? "", "yes")
+    }
+  }
+  assert_eq(db.query("numbers 5")?.len(), 5)
+
+  // The answer and the stop cross on the way: whichever wins, what follows is right.
+  spawn stop_soon(db)
+  let _ = db.query("late") catch _ { [] }
+  time.sleep(400)
+  assert_eq(db.query("numbers 5")?.len(), 5)
+  assert_eq(db.query("numbers 7")?.len(), 7)
+  db.close()
+  p.stop()
+}
+
+private fn stop_soon(db: sqlserver.Conn) {
+  time.sleep(200)
+  let _ = db.cancel() catch _ { false }
+}
+
+// ================================================================ secrets
+
+fn test_what_is_marked_secret_never_shows() -> ! {
+  let p = start(Rules())?
+  let heard: shared.Table[Int, String] = shared.table()
+  let db = sqlserver.settings(p.address())?.with_messages(fn(m) => heard.put(1, m.text)).open()?
+  let word = "hunter2 é"
+  match db.exec_with("secrets ?", [sqlserver.text(word).secret()]) {
+    ok(_) -> assert(false)
+    err(e) -> {
+      assert_eq(e.message, "sqlserver: near '[hidden]' and '[hidden]' and [hidden] and [hidden] [50000]")
+      for k in e.fields.keys() {
+        assert(not (e.fields[k] ?? "").contains("hunter2"))
+      }
+    }
+  }
+  // What it prints too.
+  assert_eq(heard.get(1) ?? "", "the password is [hidden], the value is [hidden]")
+
+  // In a prepared statement and a procedure too.
+  let kept = db.prepare("secrets ?")?
+  assert(not why(kept.apply_with([sqlserver.text(word).secret()])).contains("hunter2"))
+  db.close()
+  p.stop()
+}
+
+// ================================================================ text isn't SQL
+
+fn test_text_never_becomes_sql() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  for evil in ["'; drop table orders --", "\u{2019}; drop", "]; exec xp_cmdshell 'x'", "@p1", "a\0b", "?"] {
+    assert_eq(db.one("select {evil} as word")?.string("word") ?? "", evil)
+    assert_eq(p.ear.last("sql "), "select @p1 as word")
+  }
+  db.close()
+  p.stop()
+}
