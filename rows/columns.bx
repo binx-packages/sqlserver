@@ -48,15 +48,6 @@ type Columns {
     self.data.uint16_le(28 * i + 8)
   }
 
-  // A column that numbers its rows by itself, and one that's calculated.
-  fn identity(self, i: Int) -> Bool {
-    self.flags(i) & 16 != 0
-  }
-
-  fn computed(self, i: Int) -> Bool {
-    self.flags(i) & 32 != 0
-  }
-
   fn most(self, i: Int) -> Int {
     self.data.uint32_le(28 * i + 16)
   }

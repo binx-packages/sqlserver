@@ -1,8 +1,6 @@
-# Every push and pull request runs the package's tests against a real
-# server, one job per MySQL and MariaDB version still supported, with 100%
-# coverage required (test.sh). Once a week too, so a new release of a
-# server or of BinX that breaks something shows up even when nothing here
-# changed.
+# Every push and pull request runs the package's tests, with 100% coverage required
+# (test.sh): they have their own server, which pretends to be SQL Server. Once a week
+# too, so a new BinX that breaks something shows up even when nothing here changed.
 name: tests
 
 on:
@@ -10,16 +8,16 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    - cron: "23 6 * * 1"
+    - cron: "41 6 * * 1"
 
 jobs:
-  server:
-    name: ${{ matrix.image }}
-    runs-on: ubuntu-24.04
+  tests:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        image: ["mysql:8.0", "mysql:8.4", "mysql:9", "mariadb:10.6", "mariadb:10.11", "mariadb:11.4", "mariadb:11.8"]
+        os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@v7
 
@@ -29,8 +27,29 @@ jobs:
           repository: binx-lang/compiler
           path: .compiler
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y clang
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
       - run: cargo build --release --manifest-path .compiler/Cargo.toml
       - run: echo "$PWD/.compiler/target/release" >> "$GITHUB_PATH"
 
-      - run: DB_IMAGE=${{ matrix.image }} ./test.sh
+      - run: binx install
+      - run: ./test.sh
+
+  # Go's and Rust's clients against the same pretend server.
+  interop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: binx-lang/compiler
+          path: .compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo build --release --manifest-path .compiler/Cargo.toml
+      - run: echo "$PWD/.compiler/target/release" >> "$GITHUB_PATH"
+      - run: binx install
+      - run: ./interop/run.sh

@@ -372,7 +372,7 @@ private fn talk(cfg: Config, tcp: net.Conn, name: String, start: Link, given: Pr
       }
     }
     some(t) -> {
-      if t.c.version() == "TLSv1.3" {
+      if t.c.version() == "TLS 1.3" {
         // Its handshake goes on after its end, and couldn't be told from what comes.
         link.shut()
         return Unavailable("sqlserver: encrypt=login-only needs TLS 1.2, and the server took TLS 1.3: use encrypt=yes")

@@ -22,8 +22,6 @@ import connection.packets.{PRELOGIN, packet}
 
 // What a TLS record is, by its first byte.
 let CHANGE = 0x14
-let ALERT = 0x15
-let HANDSHAKE = 0x16
 let DATA = 0x17
 
 // A handshake's message in a packet: the most of it, and what a server's first packets

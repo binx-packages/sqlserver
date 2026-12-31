@@ -1,0 +1,13 @@
+/*
+  What bench/run.sh asks: the pretend server of the tests, without TLS, since the three
+  programs would measure it more than themselves. "numbers N" is made once.
+*/
+
+import time
+import tests.pretend.{Rules, start}
+
+fn main() -> ! {
+  let _ = start(Rules(port: 27055, encryption: 2))?
+  print("ready")
+  time.sleep(3_600_000)
+}

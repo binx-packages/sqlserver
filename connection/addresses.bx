@@ -213,7 +213,12 @@ private fn from_pairs(cfg: Config, list: List[Pair]) -> Config! {
         c = with_place(c, p.value, ",")?
         c.port = c.port == 0 ? port : c.port
       }
-      "instance" -> c.instance = p.value
+      "instance" -> {
+        if c.instance != "" {
+          return Invalid("sqlserver: the instance is in the address twice")
+        }
+        c.instance = p.value
+      }
       _ -> c = c.setting(name, p.name, p.value)?
     }
   }

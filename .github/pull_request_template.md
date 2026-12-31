@@ -8,7 +8,7 @@
 
 ## Checklist
 
-- [ ] Every change comes with a test, and `./test.sh` passes (it starts MySQL or MariaDB in Docker).
+- [ ] Every change comes with a test, and `./test.sh` passes (it needs no server).
 - [ ] Formatted with `binx fmt`.
 - [ ] The README says what changed.
 - [ ] I wrote this code myself (or its license allows it), and I agree it's licensed under Apache-2.0, like the rest of the repository.

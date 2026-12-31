@@ -2,8 +2,8 @@
 // sends must come back as it was, and what BinX's server says must read the same here.
 use std::fmt::Debug;
 
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use tiberius::numeric::Numeric;
-use tiberius::time::chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel, IntoRow, Row, Uuid};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -86,7 +86,8 @@ async fn all(failed: &mut u32, port: u16) -> Result<(), Any> {
     check(failed, "yes", r.get::<bool, _>("d"), Some(true));
     check(failed, "photo", r.get::<&[u8], _>("e"), Some(&[0u8, 255][..]));
     check(failed, "at", r.get::<DateTime<FixedOffset>, _>("f"), Some(at));
-    check(failed, "none", r.get::<&str, _>("g"), None);
+    // (It sends its NULLs without a type, and reads those as a bit.)
+    check(failed, "none", r.get::<bool, _>("g"), None);
     check(failed, "long", r.get::<&str, _>("h"), Some(long.as_str()));
     check(failed, "id", r.get::<Uuid, _>("i"), Some(id));
     check(failed, "price", r.get::<Numeric, _>("j"), Some(Numeric::new_with_scale(1999, 2)));
@@ -100,7 +101,8 @@ async fn all(failed: &mut u32, port: u16) -> Result<(), Any> {
 
     check(failed, "affected", c.execute("update orders", &[]).await?.total(), 2);
 
-    match c.simple_query("fail 547 16 The INSERT conflicted").await?.into_results().await {
+    let refused = async { c.simple_query("fail 547 16 The INSERT conflicted").await?.into_results().await }.await;
+    match refused {
         Err(tiberius::error::Error::Server(e)) => {
             check(failed, "error", (e.code(), e.state(), e.class(), e.message(), e.server(), e.procedure(), e.line()), (547, 1, 16, "The INSERT conflicted", "PRETEND", "close_order", 3));
         }

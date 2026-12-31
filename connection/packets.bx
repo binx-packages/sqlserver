@@ -29,7 +29,6 @@ let RESET = 8
 // TLS each packet goes in a record of its own, which holds 16,384 bytes.
 let FIRST_SIZE = 4096
 let SMALLEST = 512
-let LARGEST = 32767
 let LARGEST_SEALED = 16383
 
 fn head(kind: Int, state: Int, size: Int, number: Int) -> Bytes {

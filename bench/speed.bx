@@ -1,0 +1,66 @@
+/*
+  This package at work against bench/server.bx. A line is
+  "case|program|nanoseconds for one|an answer", which run.sh puts together with those of
+  the Go and the Rust program.
+*/
+
+import sqlserver
+import time
+
+let ROWS = 100_000
+let ASKS = 2_000
+
+type Order {
+  id: Int
+  city: String
+  price: Decimal
+  at: time.Time
+}
+
+fn show(name: String, since: Int, n: Int, answer: Int) {
+  print("{name}|sqlserver|{(time.now_ns() - since) / n}|{answer}")
+}
+
+fn main() -> ! {
+  let db = sqlserver.connect("Server=127.0.0.1,27055;User ID=app;Password='p@ss;w0rd é';Database=shop;Encrypt=no;Clear Password=yes")?
+
+  // The server makes these rows once: not measured.
+  let _: List[Order] = db.query("numbers 100000")?
+
+  for _ in 0..4 {
+    var t = time.now_ns()
+    let orders: List[Order] = db.query("numbers 100000")?
+    var sum = 0
+    for o in orders {
+      sum += o.id + o.city.len()
+    }
+    show("a row into a type", t, ROWS, sum)
+  }
+
+  for _ in 0..4 {
+    let t = time.now_ns()
+    var sum = 0
+    for i in 0..ASKS {
+      let city = "Montréal"
+      let row = db.one("select {i} as id, {city} as city")?
+      sum += (row.int("id") ?? 0) + (row.string("city") ?? "").len()
+    }
+    show("a question with two values", t, ASKS, sum)
+  }
+
+  for _ in 0..4 {
+    let t = time.now_ns()
+    var load = db.bulk_into("orders", ["id", "big", "float", "city"], sqlserver.BulkOptions())?
+    var rows: List[List[sqlserver.Value]] = []
+    for i in 0..ROWS {
+      rows.push([sqlserver.integer(i), sqlserver.integer(i * 1000), sqlserver.real(1.5), sqlserver.text("Québec")])
+      if rows.len() == 1000 {
+        load.add(rows)?
+        rows = []
+      }
+    }
+    let count = load.done()?
+    show("a row of a bulk load", t, ROWS, count)
+  }
+  db.close()
+}

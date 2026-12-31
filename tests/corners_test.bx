@@ -1,0 +1,389 @@
+/*
+  What rarely happens: answers cut at every byte, values read as something else, and the
+  corners of the connection.
+*/
+
+import net
+import process
+import shared
+import sqlserver
+import time
+import connection.browser.{instances}
+import connection.login.{read_giver}
+import connection.ntlm
+import connection.reading.{Look}
+import connection.tunnel.{shows}
+import connection.writing.{octets}
+import rows.cells.{Cell}
+import rows.columns.{columns_of}
+import rows.spots.{MORE, Rows}
+import tests.pretend.{ACCOUNT, Rules, every_type, start, unhex}
+
+private fn why[T](got: T!) -> String {
+  match got {
+    ok(_) -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ cut anywhere
+
+// Packets end anywhere: a row, or the columns' description, that isn't whole yet waits
+// for the rest, and never reads past what came.
+fn test_every_cut_of_an_answer() -> ! {
+  let whole = every_type(true)
+  var look = Look(whole, 1)
+  let list = look.columns() ?? []
+  assert_eq(list.len(), 34)
+  let row = look.at
+
+  for end in 1..row {
+    var cut = Look(whole.slice(0, end), 1)
+    let _ = cut.columns()
+    assert(cut.short)
+  }
+  let cols = columns_of(list)
+  for end in row..whole.len() {
+    var rows = Rows()
+    rows.read(whole.slice(0, end), row, cols)
+    assert_eq(rows.at.len(), 0)
+    assert_eq(rows.next, row)
+    if end > row {
+      assert_eq(rows.stop, MORE)
+    }
+  }
+  var rows = Rows()
+  rows.read(whole, row, cols)
+  assert_eq(rows.at.len(), 34)
+  assert_eq(rows.next, whole.len())
+}
+
+fn test_the_smallest_packets() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.connect("{p.address()};packet_size=512")?
+  assert_eq(db.one("types")?.string("long") ?? "", "abé")
+  let sum = shared.number(0)
+  db.each("numbers 500", [], fn(row) {
+    sum.add(row.int("id") ?? 0)
+  })?
+  assert_eq(sum.get(), 124_750)
+  let long = "é".repeat(5000)
+  assert_eq(db.one("select {long} as a")?.string("a") ?? "", long)
+  db.close()
+  p.stop()
+}
+
+// ================================================================ read as something else
+
+fn test_values_read_as_what_they_are_not() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let row = db.one("types")?
+  let wrong: List[fn()] = [
+    fn() { let _ = row.int("varchar") },
+    fn() { let _ = row.float("varchar") },
+    fn() { let _ = row.decimal("varchar") },
+    fn() { let _ = row.bool("varchar") },
+    fn() { let _ = row.timestamp("varchar") },
+    fn() { let _ = row.string("binary") },
+    fn() { let _ = row.int("price") },
+    fn() { let _ = row.string("colour") },
+  ]
+  for i, f in wrong {
+    let one = spawn f()
+    match one.wait() {
+      Crashed(message) -> {
+        assert(message.contains("sqlserver: "))
+        // Never the value.
+        assert(not message.contains("caf"))
+        assert(not message.contains("1234"))
+        assert(i < 7 or message.contains("no column \"colour\""))
+      }
+      _ -> assert(false)
+    }
+  }
+  db.close()
+  p.stop()
+}
+
+type Sizes {
+  tiny: Int
+  small: Int
+  number: Int
+  big: Int
+  yes: Bool
+}
+
+type Loose {
+  big: Bool
+  place: String
+}
+
+fn test_whole_numbers_of_every_size() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let s: Sizes = db.one("types")?
+  assert_eq("{s.tiny} {s.small} {s.number} {s.yes}", "255 -2 -5 true")
+  let bad: Loose! = db.one("types")
+  assert(why(bad).contains("can't be read as"))
+  let n: List[Sizes] = db.query("types")?
+  assert_eq(n[0].big, 9223372036854775807)
+  db.close()
+  p.stop()
+}
+
+fn test_moments() {
+  let at = fn(code: Int, hex: String, scale: Int) -> String {
+    let b = unhex(hex)
+    match Cell(code, b, 0, b.len(), scale).moment() {
+      some(t) -> t.iso()
+      none -> "none"
+    }
+  }
+  assert_eq(at(0x2B, "0000000000000000", 0), "none")
+  assert_eq(at(0x28, "000000", 0), "none")
+  assert_eq(at(0xE7, "32003000", 0), "none")
+}
+
+// ================================================================ the lists of values
+
+fn test_the_calls_that_take_lists() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  assert_eq(db.insert("insert into orders values (?)", ["a"])?, 42)
+  assert_eq(db.results("update orders set city = ?", ["a"])?.affected, 6)
+  assert_eq(db.one("select ? as a", ["a"])?.string("a") ?? "", "a")
+  assert_eq(db.blocks("numbers 3", [])?[0].size(), 3)
+  assert_eq(db.one_block("numbers 1", [])?[0].size(), 1)
+  assert(why(db.call("fails", [])).contains("[547]"))
+  assert(why(db.query("trick columns-none")).contains("rows without columns"))
+  db.close()
+  p.stop()
+}
+
+// Statement numbers that a server gives wrong, or a failure while it's made again.
+fn test_a_statement_that_fails_for_another_reason() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let one = db.prepare("fail 547 16 no")?
+  assert(why(one.apply([])).contains("[547]"))
+  assert(why(one.apply([])).contains("[547]"))
+  db.close()
+  p.stop()
+}
+
+// ================================================================ the connection's corners
+
+fn test_an_address_with_two_instances() {
+  let got: sqlserver.Conn! = sqlserver.connect("Server=localhost\\A;Instance=B;{ACCOUNT}")
+  assert(why(got).contains("twice"))
+}
+
+fn test_the_certificate_of_a_suffix() -> ! {
+  // localhost.example.com isn't a name here: "*.localhost" stands for any that ends so.
+  let cfg = sqlserver.settings("Server=db.localhost,27099;hostNameInCertificate=*.localhost;connect_timeout=1;{ACCOUNT}")?.with_addresses(fn(_h) => ["127.0.0.1"])
+  assert(why(cfg.open()).starts_with("sqlserver: "))
+}
+
+fn test_the_port_that_is_the_usual_one() {
+  // Nobody listens on 1433 or 1434 here, or somebody that has another certificate.
+  assert(why(sqlserver.connect("Server=localhost;connect_timeout=2;Certificate=tests/data/other-ca.pem")) != "it worked")
+  assert(why(sqlserver.connect("Server=admin:localhost;connect_timeout=2;Certificate=tests/data/other-ca.pem")) != "it worked")
+}
+
+fn test_only_the_login_encrypted_has_its_limits() -> ! {
+  let newer = start(Rules(encryption: 0, newer: true))?
+  assert(why(sqlserver.connect("{newer.address()};encrypt=login-only")).contains("needs TLS 1.2"))
+  assert_eq(newer.ear.times("login"), 0)
+  newer.stop()
+
+  let old = start(Rules(encryption: 0))?
+  let long = "x".repeat(128)
+  var c = sqlserver.settings("{old.address()};encrypt=login-only;app={long};workstation={long};database={long}")?
+  c.password = "é".repeat(120)
+  c.new_password = "é".repeat(120)
+  c.user = long
+  c.language = long
+  c.instance = long
+  assert(why(c.open()).contains("fit in 4096 bytes") or why(c.open()).contains("128 letters"))
+  old.stop()
+}
+
+fn test_a_server_that_asks_for_tokens_nobody_offered() -> ! {
+  let p = start(Rules(trick: "login-asks"))?
+  assert(why(p.connect()).contains("no place here"))
+  let cfg = sqlserver.settings("Server=localhost,{p.port};Certificate=tests/data/ca.pem")?.with_token_for(fn(_a, _b) => "tok.en")
+  assert(why(cfg.open()).contains("without https"))
+  p.stop()
+}
+
+fn test_who_gives_the_token_cut_short() {
+  match read_giver(unhex("01000000" + "01" + "ffffff00" + "09000000")) {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("who gives the tokens"))
+  }
+}
+
+// The server's clock in its challenge: 7, eight bytes. Then no older answer goes.
+fn test_ntlm_with_the_servers_clock() -> ! {
+  let head = "4e544c4d53535000" + "02000000" + "0000000000000000" + "01000000" + "0123456789abcdef" + "0000000000000000"
+  let clock = "02000200" + "4100" + "07000800" + "0011223344556677" + "00000000"
+  let out = ntlm.authenticate(unhex(head + "16001600" + "30000000" + clock), "MTL\\ana", "x", "")?.hex()
+  assert(out.contains("00".repeat(24)))
+  assert(out.contains("0011223344556677"))
+  // Details without an end.
+  let _ = ntlm.authenticate(unhex(head + "04000400" + "30000000" + "02000000"), "MTL\\ana", "x", "")?
+}
+
+// Another program of this computer that gets to the tunnel's door first.
+fn test_whoever_comes_to_the_tunnel_shows_the_secret() -> ! {
+  let door = net.listen_on("127.0.0.1", 0)?
+  let secret = octets([1, 2, 3, 4])
+  let thief = net.connect("127.0.0.1", door.port)?
+  thief.write_bytes(octets([9, 9, 9, 9]))
+  match door.accept() {
+    some(c) -> assert(not shows(c, secret))
+    none -> assert(false)
+  }
+  let gone = net.connect("127.0.0.1", door.port)?
+  gone.close()
+  match door.accept() {
+    some(c) -> assert(not shows(c, secret))
+    none -> assert(false)
+  }
+  let quiet = net.connect("127.0.0.1", door.port)?
+  match door.accept() {
+    some(c) -> assert(not shows(c, secret))
+    none -> assert(false)
+  }
+  let right = net.connect("127.0.0.1", door.port)?
+  right.write_bytes(secret)
+  match door.accept() {
+    some(c) -> assert(shows(c, secret))
+    none -> assert(false)
+  }
+  quiet.close()
+  door.close_listener()
+}
+
+fn test_a_server_that_does_not_read() -> ! {
+  // It takes the connection and nothing else; the message is larger than what waits on
+  // the way.
+  let p = start(Rules(encryption: 2))?
+  let db = sqlserver.connect("{p.address()};encrypt=no;clear_password=yes")?
+  spawn never_reads(db)
+  time.sleep(200)
+  let long = "é".repeat(20_000_000)
+  let quick = db.with_timeout(400)
+  assert(why(quick.query("select 1")) != "it worked")
+  let other = sqlserver.connect("{p.address()};encrypt=no;clear_password=yes")?
+  let _ = other.with_timeout(300).query("trick silence") catch _ { [] }
+  assert(why(other.query("select {long} as a")) != "it worked")
+  p.stop()
+}
+
+private fn never_reads(db: sqlserver.Conn) {
+  let _ = db.query("wait") catch _ { [] }
+}
+
+fn test_the_list_of_this_computers_instances() {
+  let got: List[sqlserver.Instance]! = instances("127.0.0.1")
+  match got {
+    ok(_) -> {}
+    err(e) -> assert(e.message.contains("SQL Browser"))
+  }
+}
+
+// ================================================================ the pool's corners
+
+fn test_a_pool_without_a_time_limit() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool("{p.address()};pool_timeout=0;connect_timeout=0;query_timeout=0", 1)?
+  let mine = db.acquire()?
+  spawn close_soon(mine)
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  db.close()
+  p.stop()
+}
+
+private fn close_soon(c: sqlserver.Conn) {
+  time.sleep(200)
+  c.close()
+}
+
+fn test_a_pool_closed_while_somebody_waits() -> ! {
+  let p = start(Rules(trick: "login-slow"))?
+  let db = sqlserver.pool(p.address(), 2)?
+  let mine = db.acquire()?
+  let said: Channel[String] = channel(1)
+  spawn wait_for_one(db, said)
+  // The second is opening when the pool closes.
+  time.sleep(200)
+  db.close()
+  assert((said.receive() ?? "").contains("pool is closed"))
+  mine.close()
+  time.sleep(900)
+  p.stop()
+}
+
+private fn wait_for_one(db: sqlserver.Conn, said: Channel[String]) {
+  said.send(why(db.query("numbers 1")))
+}
+
+fn test_a_connection_that_comes_too_late_goes_back() -> ! {
+  let p = start(Rules(trick: "login-slow"))?
+  let db = sqlserver.pool("{p.address()};pool_timeout=1", 1)?
+  let mine = db.acquire()?
+  assert(why(db.query("numbers 1")).contains("pool_timeout"))
+  mine.close()
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  db.close()
+  p.stop()
+}
+
+// A start that works once, and then not: whoever borrows hears why.
+fn test_a_start_that_stops_working() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.settings(p.address())?.with_start("only_once").pool(1)?
+  let _ = db.query("numbers 1")?
+  assert(why(db.query("numbers 1")).contains("[102]"))
+  p.stop()
+}
+
+// The transaction can't be undone: the connection is closed, and not lent.
+fn test_a_transaction_that_cannot_be_undone() -> ! {
+  let p = start(Rules())?
+  let db = sqlserver.pool(p.address(), 1)?
+  let mine = db.acquire()?
+  mine.begin()?
+  let _ = mine.run("refuse_rollback")?
+  mine.close()
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  assert_eq(p.ear.times("connected"), 2)
+  db.close()
+  p.stop()
+}
+
+// ================================================================ loads
+
+fn test_loads_that_break() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  assert(why(db.bulk("nothing_at_all", ["odd"], [])).contains("a table's columns"))
+  p.stop()
+
+  let q = start(Rules())?
+  let slow = q.connect()?
+  var load = slow.with_timeout(300).bulk_into("orders", ["id", "city"], sqlserver.BulkOptions())?
+  assert(why(slow.bulk("orders", ["id"], [])).contains("in the middle of another question"))
+  slow.close()
+  var rows: List[List[sqlserver.Value]] = []
+  for i in 0..500 {
+    rows.push([sqlserver.integer(i), sqlserver.text("Laval")])
+  }
+  match load.add(rows) {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("closed"))
+  }
+  q.stop()
+}

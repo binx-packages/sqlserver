@@ -162,6 +162,10 @@ type Session {
   begun: Int = 0
   statements: List[String] = []
 
+  // Its own bad behaviour, from a statement that asked for it.
+  once: Bool = false
+  stubborn: Bool = false
+
   // The table's columns, between "insert bulk" and the rows.
   target: String = ""
 
@@ -413,6 +417,17 @@ type Session {
         self.send(w.done())
         return false
       }
+      "login-asks" -> {
+        // Who gives the token: asked of somebody who brings one, or twice.
+        for _ in 0..3 {
+          self.send(octets([0xEE, 4, 0, 0, 0, 0, 0, 0, 0]))
+          let answer = self.message()
+          match answer {
+            some(_) -> self.ear.hear("answered")
+            none -> return false
+          }
+        }
+      }
       "login-questions" -> {
         // One question after another, for ever.
         while true {
@@ -479,6 +494,9 @@ type Session {
       let_in = token == self.rules.password
     }
 
+    if self.rules.trick == "login-slow" {
+      time.sleep(600)
+    }
     if not let_in {
       w.bytes(failure(18456, 14, self.rules.token == "" ? "Login failed for user '{l.user}'." : "Login failed for the token {self.password}"))
       w.bytes(done(2, 0, 0))
@@ -557,6 +575,10 @@ type Session {
         let what = m.body.uint16_le(from)
         self.ear.hear("transaction {what} {what == 5 ? m.body.byte(from + 2) : 0}")
         var w = Writer()
+        if what == 8 and self.stubborn {
+          self.send(failure(3903, 16, "no") + done(2, 0, 0))
+          return true
+        }
         if what == 5 {
           self.begun += 1
           self.transaction = 1000 + self.begun
@@ -659,12 +681,14 @@ type Session {
 
     self.ear.hear("call {name} {given.map(fn(p) => "{p.name}={p.text()}{p.out ? " out" : ""}").join(",")}")
     var w = Writer()
-    match name {
+    // (Other clients send the name without brackets.)
+    match name.starts_with("[") ? name : "[{name.replace(".", "].[")}]" {
       "[sp_getapplock]" -> {
         let wanted = given[0].text()
         w.byte(0x79)
         w.int32((wanted == "taken" ? -1 : (wanted == "deadlock" ? -3 : (wanted == "wrong" ? -999 : 0))) & 0xFFFF_FFFF)
       }
+      "[fails]" -> w.bytes(failure(547, 16, "The INSERT conflicted"))
       "[sp_releaseapplock]" -> {
         w.byte(0x79)
         w.int32(given[0].text() == "not mine" ? 0xFFFF_FC19 : 0)
@@ -759,6 +783,10 @@ type Session {
     if text.starts_with("select top (0)") {
       self.target = text
       let missing = text.contains("[missing]")
+      if text.contains("[nothing_at_all]") {
+        self.send(done(0, 0, 0))
+        return true
+      }
       w.bytes(missing ? failure(208, 16, "Invalid object name 'missing'.") : columns(target_columns(text)))
       w.bytes(done(missing ? 2 : 0x10, 0xC1, 0))
       self.send(w.done())
@@ -801,6 +829,16 @@ type Session {
         w.bytes(change_number(10, 0, self.transaction))
         self.transaction = 0
         w.bytes(done(2, 0, 0))
+      }
+
+      "only_once" -> {
+        w.bytes(self.once ? failure(102, 15, "not twice") + done(2, 0, 0) : done(0, 0, 0))
+        self.once = true
+      }
+
+      "refuse_rollback" -> {
+        self.stubborn = true
+        w.bytes(done(0, 0, 0))
       }
 
       "forget" -> {
@@ -939,6 +977,13 @@ type Session {
 
   // `count` rows of an order: a number, a city, a price and a moment.
   private var fn numbers(self, count: Int) {
+    match self.loaded.get("numbers {count}") {
+      some(made) -> {
+        self.send(made)
+        return
+      }
+      none -> {}
+    }
     var w = Writer()
     w.bytes(columns([
       number_column("id"),
@@ -960,13 +1005,11 @@ type Session {
       w.int32(i * 10_000_000)
       w.byte(0)
       w.bytes(octets([0x8C, 0x4A, 0x0B]))
-      if w.len() > 60_000 {
-        self.send_as(ANSWER, w.done(), false)
-        w = Writer()
-      }
     }
     w.bytes(done(0x10, 0xC1, count))
-    self.send(w.done())
+    let all = w.done()
+    self.loaded.put("numbers {count}", all)
+    self.send(all)
   }
 
   // Rows for ever, until the client says stop; `deaf`: whatever it says.
@@ -1080,6 +1123,7 @@ type Session {
         w.bytes(octets([0xAE, 2]))
         w.int32(0x7FFF_FFFF)
       }
+      "columns-none" -> w.bytes(octets([0x81, 255, 255, 0xD1, 4, 1, 0, 0, 0]))
       "login" -> w.bytes(welcome(0x7400_0004) + done(0, 0, 0))
       "welcome" -> w.bytes(octets([0xAD, 1, 0, 1]))
       "output-type" -> w.bytes(octets([0xAC, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x99]))
@@ -1547,7 +1591,7 @@ private fn target_columns(sql: String) -> List[Bytes] {
 }
 
 // A row with every type (`all`: also those that not every client reads); the bytes were made apart, with Python's struct and datetime.
-private fn every_type(all: Bool) -> Bytes {
+fn every_type(all: Bool) -> Bytes {
   let latin = COLLATION()
   var list: List[Bytes] = []
   var row = Writer()
