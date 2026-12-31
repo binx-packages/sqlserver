@@ -61,7 +61,7 @@ var types = map[string]string{
 	"offset": "2026-12-31 20:00:00.5 -05:00", "datetime": "2026-12-31 23:59:59.997 +00:00",
 	"small_datetime": "2026-12-31 13:45:00 +00:00", "varchar": "café", "japanese": "日本", "char": "ab  ", "nchar": "aé",
 	"binary": "0001ff", "long": "abé", "blob": "00ff10", "xml": "<a/>", "variant": "7", "nothing": "NULL",
-	"untyped": "NULL", "place": "0102", "text": "café", "ntext": "aé", "image": "0001ff",
+	"untyped": "NULL", "no_xml": "NULL", "no_text": "NULL", "place": "0102", "text": "café", "ntext": "aé", "image": "0001ff",
 	"guid": "ff19966f868b11d0b42d00c04fc964ff",
 }
 

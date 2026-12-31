@@ -266,7 +266,7 @@ private fn waited_for(reply: Channel[Conn!], box: Channel[Ask], until: Int) -> C
   }
 }
 
-private fn return_late(reply: Channel[Conn!], box: Channel[Ask]) {
+fn return_late(reply: Channel[Conn!], box: Channel[Ask]) {
   match reply.receive_within(60_000).value() {
     some(got) -> match got {
       ok(c) -> box.send(Give(c.lent, true))

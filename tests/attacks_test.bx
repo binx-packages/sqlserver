@@ -26,6 +26,7 @@ fn test_answers_that_make_no_sense() -> ! {
     ["short-packet", "isn't a packet of an answer"],
     ["rows-first", "rows without columns"],
     ["no-end", "an answer without an end"],
+    ["rows-no-end", "an answer without an end"],
     ["nothing", "an answer without an end"],
     ["after-end", "something after the end"],
     ["after-message", "something after the end"],
@@ -39,6 +40,7 @@ fn test_answers_that_make_no_sense() -> ! {
     ["half-columns", "isn't right"],
     ["variant", "a row's lengths"],
     ["long-message", "isn't right"],
+    ["cut-token", "ended in the middle"],
     ["cut-message", "isn't right"],
     ["feature", "isn't right"],
     ["login", "a login's message"],
@@ -93,6 +95,9 @@ fn test_the_largest_answer() -> ! {
   assert(why(db.query("numbers 20000")).contains("max_answer"))
   assert_eq(db.query("numbers 5")?.len(), 5)
 
+  // One large value counts as it comes.
+  assert(why(db.query("wide 300000")).contains("max_answer"))
+
   // Values that take a bit each on the way count for the place they take here.
   assert(why(db.query("nulls 5000")).contains("max_answer"))
   assert_eq(db.query("nulls 100")?.len(), 100)
@@ -134,7 +139,14 @@ fn test_the_time_limit() -> ! {
   // The server stopped it, and the connection is as good as before.
   assert_eq(db.query("numbers 5")?.len(), 5)
 
-  // Endless rows end there too.
+  // Endless rows end there too, also with TLS first.
+  let q = start(Rules(strict: true))?
+  let strict = sqlserver.connect("{q.address()};encrypt=strict")?
+  assert(why(strict.with_timeout(300).results("endless")) != "it worked")
+  assert_eq(strict.query("numbers 5")?.len(), 5)
+  strict.close()
+  q.stop()
+
   assert(why(db.with_timeout(300).results("endless")) != "it worked")
   assert_eq(db.query("numbers 5")?.len(), 5)
   db.close()
@@ -162,6 +174,9 @@ fn test_endless_rows_that_go_on_after_the_stop() -> ! {
   assert(why(db.with_timeout(200).query("endless deaf")) != "it worked")
   assert(time.now_ms() - began < 8000)
   assert(why(db.query("numbers 1")) != "it worked")
+  while p.ear.times("gone") == 0 {
+    time.sleep(50)
+  }
   p.stop()
 }
 
@@ -188,7 +203,11 @@ fn test_a_statement_stopped_from_another_process() -> ! {
   time.sleep(400)
   assert_eq(db.query("numbers 5")?.len(), 5)
   assert_eq(db.query("numbers 7")?.len(), 7)
-  db.close()
+
+  // It crosses, and the server goes away before its last word.
+  spawn stop_soon(db)
+  assert(why(db.query("late gone")) != "it worked")
+  assert(why(db.query("numbers 5")) != "it worked")
   p.stop()
 }
 

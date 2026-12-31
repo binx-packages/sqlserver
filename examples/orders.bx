@@ -1,0 +1,79 @@
+/*
+  Orders of a shop in SQL Server: a table, a load, a transaction, and a pool that several
+  processes share.
+
+    cd examples && DATABASE_URL="Server=localhost;Database=shop;User ID=app;Password=...;Certificate=ca.pem" binx run orders.bx
+*/
+
+import env
+import sqlserver
+
+type Total {
+  city: String
+  orders: Int
+  total: Decimal
+}
+
+fn main() {
+  match tour(env.get("DATABASE_URL") ?? "Server=localhost;Database=shop;User ID=app") {
+    ok -> print("done")
+    err(e) -> print(e.message)
+  }
+}
+
+fn tour(address: String) -> ! {
+  // ------------------------------------------------ one connection
+
+  let db = sqlserver.connect(address)?
+  print("SQL Server {db.server_version()}")
+
+  db.run("if object_id('dbo.quebec_orders') is not null drop table dbo.quebec_orders")?
+  db.run("create table dbo.quebec_orders (id int identity primary key, city nvarchar(50) not null, total money not null)")?
+
+  // Many rows in one message.
+  var rows: List[List[sqlserver.Value]] = []
+  for i in 0..3000 {
+    let city = ["Montréal", "Québec", "Laval"][i % 3]
+    rows.push([sqlserver.text(city), sqlserver.decimal(19.99)])
+  }
+  print("loaded: {db.bulk("dbo.quebec_orders", ["city", "total"], rows)?}")
+
+  // Both statements, or none.
+  let city = "Gatineau"
+  let id = db.transaction(fn(tx) -> Int! {
+    let id = tx.insert("insert into dbo.quebec_orders (city, total) values ({city}, 5)")?
+    tx.exec("update dbo.quebec_orders set total = total + 1 where id = {id}")?
+    id
+  })?
+  print("the new order: {id}")
+
+  // ------------------------------------------------ a pool
+
+  // Three processes share two connections; each call borrows one.
+  let pool = sqlserver.pool(address, 2)?
+  let done: Channel[String] = channel()
+  for name in ["Montréal", "Québec", "Laval"] {
+    spawn count_in(pool, name, done)
+  }
+  for _ in 0..3 {
+    print(done.receive() ?? "?")
+  }
+  pool.close()
+
+  // ------------------------------------------------ reading back
+
+  let totals: List[Total] = db.query("select city, count(*) as orders, sum(total) as total from dbo.quebec_orders group by city order by city")?
+  for t in totals {
+    print("{t.city}: {t.orders} orders, {t.total}")
+  }
+  db.run("drop table dbo.quebec_orders")?
+  db.close()
+}
+
+fn count_in(pool: sqlserver.Conn, city: String, done: Channel[String]) {
+  let line = match pool.one("select count(*) as n from dbo.quebec_orders where city = {city}") {
+    ok(row) -> "{city}: {row.int("n") ?? 0}"
+    err(e) -> e.message
+  }
+  done.send(line)
+}

@@ -58,7 +58,7 @@ type Conn {
 
   // What never comes out in a message.
   #[Sensitive]
-  secrets: List[String] = []
+  secrets: List[String]
 
   // Lent by a pool: its number there, and the pool's mailbox to give it back to.
   lent: Int = -1

@@ -12,7 +12,11 @@ import connection.browser.{instances}
 import connection.login.{read_giver}
 import connection.ntlm
 import connection.reading.{Look}
-import connection.tunnel.{shows}
+import connection.links
+import connection.packets.{Incoming}
+import connection.tunnel.{bring_down, meet, send_up, shows, sure, there}
+import pool.pooling.{return_late}
+import queries.answers.{skip_to_stop}
 import connection.writing.{octets}
 import rows.cells.{Cell}
 import rows.columns.{columns_of}
@@ -34,10 +38,11 @@ fn test_every_cut_of_an_answer() -> ! {
   let whole = every_type(true)
   var look = Look(whole, 1)
   let list = look.columns() ?? []
-  assert_eq(list.len(), 34)
-  let row = look.at
+  assert_eq(list.len(), 36)
+  // (After the columns: by which they're in order.)
+  let row = look.at + 5
 
-  for end in 1..row {
+  for end in 1..row - 5 {
     var cut = Look(whole.slice(0, end), 1)
     let _ = cut.columns()
     assert(cut.short)
@@ -54,7 +59,7 @@ fn test_every_cut_of_an_answer() -> ! {
   }
   var rows = Rows()
   rows.read(whole, row, cols)
-  assert_eq(rows.at.len(), 34)
+  assert_eq(rows.at.len(), 36)
   assert_eq(rows.next, whole.len())
 }
 
@@ -168,6 +173,11 @@ fn test_a_statement_that_fails_for_another_reason() -> ! {
   let one = db.prepare("fail 547 16 no")?
   assert(why(one.apply([])).contains("[547]"))
   assert(why(one.apply([])).contains("[547]"))
+
+  // It worked once.
+  let two = db.prepare("only_once")?
+  let _ = two.apply([])?
+  assert(why(two.apply([])).contains("[102]"))
   db.close()
   p.stop()
 }
@@ -197,15 +207,16 @@ fn test_only_the_login_encrypted_has_its_limits() -> ! {
   assert_eq(newer.ear.times("login"), 0)
   newer.stop()
 
+  // Every text as long as it can be: more than one packet.
   let old = start(Rules(encryption: 0))?
   let long = "x".repeat(128)
-  var c = sqlserver.settings("{old.address()};encrypt=login-only;app={long};workstation={long};database={long}")?
-  c.password = "é".repeat(120)
-  c.new_password = "é".repeat(120)
-  c.user = long
+  var c = sqlserver.settings("Server=localhost,{old.port};Certificate=tests/data/ca.pem;encrypt=login-only")?
+  c.application = long
   c.language = long
-  c.instance = long
-  assert(why(c.open()).contains("fit in 4096 bytes") or why(c.open()).contains("128 letters"))
+  c.database = long
+  c = c.with_login(fn(_b) => "x".repeat(4000).to_bytes())
+  assert(why(c.open()).contains("fit in 4096 bytes"))
+  assert_eq(old.ear.times("login"), 0)
   old.stop()
 }
 
@@ -267,23 +278,235 @@ fn test_whoever_comes_to_the_tunnel_shows_the_secret() -> ! {
 }
 
 fn test_a_server_that_does_not_read() -> ! {
-  // It takes the connection and nothing else; the message is larger than what waits on
-  // the way.
+  // The message is larger than what fits on the way.
   let p = start(Rules(encryption: 2))?
   let db = sqlserver.connect("{p.address()};encrypt=no;clear_password=yes")?
-  spawn never_reads(db)
-  time.sleep(200)
-  let long = "é".repeat(20_000_000)
-  let quick = db.with_timeout(400)
-  assert(why(quick.query("select 1")) != "it worked")
+  let _ = db.query("sleep 1500")?
+  let long = "é".repeat(10_000_000)
+  assert(why(db.with_timeout(300).query("select {long} as a")).contains("didn't take the message in time"))
+  assert(why(db.query("numbers 1")).contains("is closed"))
+
+  // One that sends without an end is told to stop, also without TLS.
   let other = sqlserver.connect("{p.address()};encrypt=no;clear_password=yes")?
-  let _ = other.with_timeout(300).query("trick silence") catch _ { [] }
-  assert(why(other.query("select {long} as a")) != "it worked")
+  assert(why(other.with_timeout(300).results("endless")) != "it worked")
+  assert_eq(other.query("numbers 5")?.len(), 5)
+  while p.ear.times("awake") == 0 {
+    time.sleep(50)
+  }
   p.stop()
 }
 
-private fn never_reads(db: sqlserver.Conn) {
-  let _ = db.query("wait") catch _ { [] }
+// A pool of connections that nothing closes, as with a server that has no TLS.
+fn test_a_pool_without_tls() -> ! {
+  let p = start(Rules(encryption: 2))?
+  let db = sqlserver.pool("{p.address()};encrypt=no;clear_password=yes", 1)?
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  assert_eq(db.query("numbers 1")?.len(), 1)
+  db.close()
+  p.stop()
+}
+
+// A pool isn't one connection: nothing is sent to it, or read from it.
+fn test_a_pool_as_a_link() -> ! {
+  let link = links.Pooled(channel(1))
+  assert(not link.encrypted())
+  assert(not link.keep())
+  assert(not link.quiet())
+  link.shut()
+  match link.send(octets([1]), 0) {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("is closed"))
+  }
+  match link.recv(0)? {
+    some(_) -> assert(false)
+    none -> {}
+  }
+}
+
+// ================================================================ TLS inside packets, by hand
+
+private type Pair {
+  a: net.Conn
+  b: net.Conn
+}
+
+private fn pair() -> Pair! {
+  let door = net.listen_on("127.0.0.1", 0)?
+  let a = net.connect("127.0.0.1", door.port)?
+  let b = door.accept() ?? panic("nobody")
+  door.close_listener()
+  Pair(a, b)
+}
+
+private fn come(c: net.Conn, size: Int) -> String! {
+  var got = "".to_bytes()
+  while got.len() < size {
+    match c.read_bytes_within(2000)? {
+      some(b) -> got = got + b
+      none -> return "gone"
+    }
+  }
+  got.hex()
+}
+
+private fn up(near: Pair, server: Pair, newer: Int) {
+  let _ = near.b.keep()
+  let _ = server.a.keep()
+  let n = shared.number(newer)
+  send_up(near.b, server.a, n)
+}
+
+private fn down(server: Pair, near: Pair) {
+  let _ = server.a.keep()
+  let _ = near.b.keep()
+  bring_down(server.a, near.b, shared.number(0))
+}
+
+fn test_records_that_come_in_halves() -> ! {
+  // Up: each whole record of the handshake in a packet, and then as they are.
+  let near = pair()?
+  let server = pair()?
+  spawn up(near, server, 0)
+  near.a.write_bytes(unhex("1603030002aa"))
+  time.sleep(100)
+  near.a.write_bytes(unhex("bb"))
+  assert_eq(come(server.b, 15)?, "1201000f00000100" + "1603030002aabb")
+  near.a.write_bytes(unhex("1703030001cc"))
+  assert_eq(come(server.b, 6)?, "1703030001cc")
+  near.a.close()
+  assert_eq(come(server.b, 1)?, "gone")
+
+  // Down: packets in halves, a header in halves, and then a record.
+  let other = pair()?
+  let from = pair()?
+  spawn down(from, other)
+  from.b.write_bytes(unhex("0401"))
+  time.sleep(100)
+  from.b.write_bytes(unhex("000a00000100"))
+  time.sleep(100)
+  from.b.write_bytes(unhex("aabb"))
+  assert_eq(come(other.a, 2)?, "aabb")
+  from.b.write_bytes(unhex("1703030001cc"))
+  assert_eq(come(other.a, 6)?, "1703030001cc")
+  from.b.close()
+  assert_eq(come(other.a, 1)?, "gone")
+}
+
+fn test_a_handshake_whose_packets_lie() -> ! {
+  for bad in ["0401000700000100", "9901000900000100aa"] {
+    let near = pair()?
+    let from = pair()?
+    spawn down(from, near)
+    from.b.write_bytes(unhex(bad))
+    assert_eq(come(near.a, 1)?, "gone")
+  }
+}
+
+// The other side is closed already: this one closes too.
+fn test_either_side_that_is_gone() -> ! {
+  let near = pair()?
+  let server = pair()?
+  server.a.close()
+  send_up_of(near, server, "1603030001aa")
+  let second = pair()?
+  let gone = pair()?
+  gone.a.close()
+  send_up_of(second, gone, "1703030001aa")
+
+  let from = pair()?
+  let shut = pair()?
+  shut.b.close()
+  from.b.write_bytes(unhex("0401000900000100aa"))
+  bring_down(from.a, shut.b, shared.number(0))
+  assert_eq(come(from.b, 1)?, "gone")
+}
+
+private fn send_up_of(near: Pair, server: Pair, hex: String) {
+  near.a.write_bytes(unhex(hex))
+  send_up(near.b, server.a, shared.number(0))
+}
+
+fn test_somebody_at_the_tunnels_door_first() -> ! {
+  let door = net.listen_on("127.0.0.1", 0)?
+  let thief = net.connect("127.0.0.1", door.port)?
+  thief.write_bytes(octets([7]))
+  thief.close()
+  let ends = meet(door, time.now_ms() + 5000)?
+  ends.near.write_bytes(unhex("aabb"))
+  assert_eq(come(ends.far, 2)?, "aabb")
+  door.close_listener()
+}
+
+fn test_what_was_not_sent() {
+  match sure(false) {
+    ok -> assert(false)
+    err(e) -> assert_eq(e.fields["broken"] ?? "", "yes")
+  }
+  let nothing: Int? = none
+  assert(why(there(nothing)).contains("is closed"))
+}
+
+// ================================================================ after a stop
+
+// The stop's end may be read already when the program's own function fails.
+fn test_an_end_that_was_read_already() -> ! {
+  let done = unhex("fd20000000" + "00".repeat(8))
+  var wire = Incoming(links.Pooled(channel(1)), 0, 0)
+  wire.data = done
+  wire.ended = true
+  assert(skip_to_stop(wire, 0)?.ended)
+}
+
+fn test_a_connection_that_comes_after_nobody_waits() -> ! {
+  let p = start(Rules())?
+  let reply: Channel[sqlserver.Conn!] = channel(1)
+  let box: Channel[sqlserver.Ask] = channel(1)
+  reply.send(p.connect())
+  return_late(reply, box)
+  match box.receive() {
+    some(ask) -> match ask {
+      Give(_, healthy) -> assert(healthy)
+      _ -> assert(false)
+    }
+    none -> assert(false)
+  }
+  p.stop()
+}
+
+// ================================================================ the pretend server itself
+
+fn test_how_other_clients_ask_for_a_tables_columns() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  assert_eq(db.results("SELECT TOP 0 * FROM orders")?.results[0].columns.count, 4)
+  assert_eq(db.results("select * from orders SET FMTONLY OFF")?.results[0].columns.count, 7)
+  p.ear.check(false, "on purpose")
+  assert_eq(p.ear.last("wrong "), "on purpose")
+  db.close()
+  p.stop()
+}
+
+type Basket {
+  items: List[Int]
+  paid: Bool
+}
+
+fn test_json_in_a_column() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let items = "[1, 2]"
+  let paid = "true"
+  let b: Basket = db.one("select {items} as items, {paid} as paid")?
+  assert_eq(b.items, [1, 2])
+  assert(b.paid)
+  let no = "false"
+  let c: Basket = db.one("select {items} as items, {no} as paid")?
+  assert(not c.paid)
+  let odd = "perhaps"
+  let d: Basket! = db.one("select {items} as items, {odd} as paid")
+  assert(why(d).contains("can't be read as"))
+  db.close()
+  p.stop()
 }
 
 fn test_the_list_of_this_computers_instances() {

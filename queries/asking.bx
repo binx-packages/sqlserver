@@ -94,9 +94,7 @@ extend Conn {
   */
   fn asked(self, kind: Int, body: Bytes, taker: Taker?) -> Outcome! {
     let live = self.live
-    if not live.busy.swap(IDLE, SENDING) {
-      return Conflict("sqlserver: this connection is in the middle of another question, of another process or of the function that reads this one's rows: each process takes its own from a pool (db.acquire())")
-    }
+    self.take_turn()?
 
     let deadline = after(self.cfg.query_timeout)
     let reset = live.reset.swap(1, 0)
@@ -107,6 +105,13 @@ extend Conn {
     }
     let _ = live.busy.set(WAITING)
     self.answered(Reader(self, Incoming(self.link, deadline, taken(taker) ? 0 : self.cfg.max_answer), taker))
+  }
+
+  // One question at a time.
+  fn take_turn(self) -> ! {
+    if not self.live.busy.swap(IDLE, SENDING) {
+      return Conflict("sqlserver: this connection is in the middle of another question, of another process or of the function that reads this one's rows: each process takes its own from a pool (db.acquire())")
+    }
   }
 
   // The answer to a load, whose rows are sent.

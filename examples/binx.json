@@ -1,0 +1,16 @@
+{
+  "name": "sqlserver_examples",
+  "dependencies": {
+    "sqlserver": ".."
+  },
+  "permissions": {
+    "sqlserver": [
+      "network",
+      "files"
+    ],
+    "dns": [
+      "network",
+      "files"
+    ]
+  }
+}

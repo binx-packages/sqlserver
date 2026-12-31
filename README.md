@@ -6,6 +6,15 @@ A client of Microsoft SQL Server and Azure SQL for [BinX](https://github.com/bin
 binx add github.com/binx-packages/sqlserver
 ```
 
+It reaches the network, and files (certificates). So does [dns](https://github.com/binx-packages/dns), which it uses to find every address of a name. `binx.json` has to allow both:
+
+```json
+"permissions": {
+  "sqlserver": ["network", "files"],
+  "dns": ["network", "files"]
+}
+```
+
 ```
 import sqlserver
 

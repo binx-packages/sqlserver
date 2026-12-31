@@ -116,8 +116,10 @@ fn test_what_is_refused_says_why() {
   assert(why("server=db;server=db").contains("twice"))
   assert(why("jdbc:sqlserver://db;servername=other").contains("twice"))
   assert(why("sqlserver://a:b@db?user=c").contains("twice"))
-  assert(why("server=db\\a;instance=b;x=1").contains("unknown"))
+  assert(why("server=db\\a;instance=b").contains("twice"))
   assert(why("jdbc:sqlserver://db\\a;servername=b\\c").contains("twice"))
+  assert(why("server=db;instance=a;instance=b").contains("twice"))
+  assert(why("instance=b;server=db\\a").contains("in the address twice"))
   assert(why("server=db;password").contains("has no ="))
   assert(why("server=db;pwd='abc").contains("never ends"))
   assert(why("odbc:server=db;pwd=\{abc").contains("never ends"))
@@ -155,4 +157,3 @@ fn test_no_message_shows_the_password() {
     assert(not why(address).contains("hunter2"))
   }
 }
-

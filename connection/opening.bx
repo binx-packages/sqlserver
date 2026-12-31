@@ -249,9 +249,8 @@ private fn no_tls(e: Error) -> Error {
 private fn the_one(cfg: Config, c: tls.Conn) -> ! {
   var wanted = cfg.fingerprint.replace(":", "").replace(" ", "").lower()
   if cfg.exact != "" {
-    let pem = fs.read(cfg.exact) catch e {
-      return Invalid("sqlserver: the certificate in server_certificate can't be read: {e.message}")
-    }
+    // (TLS read the same file a moment ago. One that's gone since fits nothing.)
+    let pem = fs.read(cfg.exact) catch _ { "" }
     let from = pem.find("-----BEGIN CERTIFICATE-----") ?? pem.len()
     let to = pem.find("-----END CERTIFICATE-----") ?? 0
     let body = from + 27 < to ? pem.slice(from + 27, to) : ""
@@ -262,14 +261,11 @@ private fn the_one(cfg: Config, c: tls.Conn) -> ! {
     return
   }
 
-  let shown = match c.peer_certificate() {
-    some(cert) -> cert.fingerprint.replace(":", "").lower()
-    // can't happen: the handshake ended, and it needs one
-    none -> ""
+  match c.peer_certificate() {
+    some(shown) -> if shown.fingerprint.replace(":", "").lower() == wanted { return }
+    none -> {}
   }
-  if shown != wanted {
-    return Unavailable("sqlserver: the server's certificate is good, and isn't the one that the address says")
-  }
+  Unavailable("sqlserver: the server's certificate is good, and isn't the one that the address says")
 }
 
 // ================================================================ the conversation
@@ -289,12 +285,7 @@ private fn enter(cfg: Config, tcp: net.Conn, name: String, proofs: Proofs, deadl
   var link = links.Plain(tcp)
   let strict = cfg.encrypt.text() == "strict"
   if strict {
-    let c = secured(cfg, tcp, name, deadline)?
-    link = links.Secure(c)
-    the_one(cfg, c) catch e {
-      link.shut()
-      return e
-    }
+    link = links.Secure(secured(cfg, tcp, name, deadline)?)
   }
   talk(cfg, tcp, name, link, proofs, deadline) catch e {
     // Everything that fails from here on ends the connection.
@@ -333,10 +324,6 @@ private fn talk(cfg: Config, tcp: net.Conn, name: String, start: Link, given: Pr
         return no_tls(e)
       }
       link = links.Secure(t.c)
-      the_one(cfg, t.c) catch e {
-        link.shut()
-        return e
-      }
       match how {
         LoginOnly -> tunnel = t
         _ -> {}
@@ -345,7 +332,21 @@ private fn talk(cfg: Config, tcp: net.Conn, name: String, start: Link, given: Pr
     _ -> {}
   }
 
-  // The login.
+  log_in(cfg, tcp, link, tunnel, proofs, deadline) catch e {
+    link.shut()
+    return e
+  }
+}
+
+// The login, on a way that's as closed as it will be.
+private fn log_in(cfg: Config, tcp: net.Conn, start: Link, tunnel: Tunnel?, given: Proofs, deadline: Int) -> Entered! {
+  var link = start
+  var proofs = given
+  match link {
+    Secure(c) -> the_one(cfg, c)?
+    _ -> {}
+  }
+
   if cfg.ntlm {
     proofs.windows = true
     proofs.first = ntlm.negotiate()
@@ -354,31 +355,21 @@ private fn talk(cfg: Config, tcp: net.Conn, name: String, start: Link, given: Pr
     some(own) -> {
       let answer = own.answer
       proofs.windows = true
-      proofs.first = answer(empty()) catch e {
-        link.shut()
-        return e
-      }
+      proofs.first = answer(empty())?
     }
     none -> {}
   }
   let most = link.encrypted() and cfg.packet_size > LARGEST_SEALED ? LARGEST_SEALED : cfg.packet_size
-  let body = login_message(cfg, most, how.text() == "strict", proofs)
+  let body = login_message(cfg, most, cfg.encrypt.text() == "strict", proofs)
 
   match tunnel {
-    none -> {
-      send_message(link, LOGIN, body, FIRST_SIZE, false, deadline) catch e {
-        link.shut()
-        return e
-      }
-    }
+    none -> send_message(link, LOGIN, body, FIRST_SIZE, false, deadline)?
     some(t) -> {
       if t.c.version() == "TLS 1.3" {
         // Its handshake goes on after its end, and couldn't be told from what comes.
-        link.shut()
         return Unavailable("sqlserver: encrypt=login-only needs TLS 1.2, and the server took TLS 1.3: use encrypt=yes")
       }
       if body.len() + 8 > FIRST_SIZE {
-        link.shut()
         return Invalid("sqlserver: with encrypt=login-only the login must fit in 4096 bytes: shorten the application's name and the others")
       }
       send_only(t, packets.packet(LOGIN, packets.LAST, 1, body), deadline)?
@@ -386,10 +377,7 @@ private fn talk(cfg: Config, tcp: net.Conn, name: String, start: Link, given: Pr
     }
   }
 
-  logged_in(cfg, link, proofs, most, deadline) catch e {
-    link.shut()
-    return e
-  }
+  logged_in(cfg, link, proofs, most, deadline)
 }
 
 // What the server answers to the login, and its questions.
@@ -480,21 +468,7 @@ private fn logged_in(cfg: Config, link: Link, proofs: Proofs, most: Int, deadlin
 
       TokenWanted(data) -> {
         questions += 1
-        if not proofs.asks or questions > 1 {
-          return garbled("a question that has no place here")
-        }
-        let giver = read_giver(data)?
-        let token = match cfg.token {
-          some(source) -> {
-            let give = source.give
-            give(giver.who, giver.what)?
-          }
-          // can't happen: `proofs.asks` says there is one
-          none -> ""
-        }
-        if token == "" {
-          return Unauthorized("sqlserver: the function of `with_token_for` gave an empty token")
-        }
+        let token = token_asked(cfg, data, questions)?
         secrets.push(token)
         wire.finish()?
         send_message(link, TOKEN, token_message(token), FIRST_SIZE, false, deadline)?
@@ -529,6 +503,20 @@ private fn logged_in(cfg: Config, link: Link, proofs: Proofs, most: Int, deadlin
     none -> conn.begin_session()?
   }
   Entered(conn, route)
+}
+
+// The token, for a server that says who gives it: asked once, of a login that offered.
+private fn token_asked(cfg: Config, data: Bytes, questions: Int) -> String! {
+  match cfg.token {
+    some(source) -> if source.asks and questions == 1 {
+      let giver = read_giver(data)?
+      let give = source.give
+      let token = give(giver.who, giver.what)?
+      return token == "" ? Unauthorized("sqlserver: the function of `with_token_for` gave an empty token") : token
+    }
+    none -> {}
+  }
+  garbled("a question that has no place here")
 }
 
 // Where the server sends the login on to: TCP, a port, and a name.

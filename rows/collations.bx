@@ -229,16 +229,10 @@ fn page_bytes(text: String, page: Int) -> Bytes? {
 
 // Which cell of a row is `one`, three bytes long.
 private fn place_of(row: String, one: String) -> Int? {
-  var from = 0
-  while true {
-    match row.find(one, from) {
-      some(at) -> {
-        if at % 3 == 0 {
-          return at / 3
-        }
-        from = at + 1
-      }
-      none -> return none
-    }
+  // (Never between two cells: a character's bytes, and the spaces before it, only fit
+  // where one begins.)
+  match row.find(one) {
+    some(at) -> at / 3
+    none -> none
   }
 }

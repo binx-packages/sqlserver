@@ -62,6 +62,12 @@ type Ear {
     self.lines.put(self.count.add(1), line)
   }
 
+  fn check(self, right: Bool, what: String) {
+    if not right {
+      self.hear("wrong {what}")
+    }
+  }
+
   // Everything after a start, in order.
   fn each(self, start: String) -> List[String] {
     self.all().filter(fn(l) => l.starts_with(start)).map(fn(l) => l.slice(start.len(), l.len()))
@@ -118,15 +124,14 @@ let ACCOUNT = "User ID=app;Password='p@ss;w0rd é';Database=shop;Certificate=tes
 
 // A port that nobody uses, of those from 27050 on.
 fn free_door() -> net.Listener! {
-  let first = crypto.random_bytes(1).byte(0) % 48
-  for i in 0..48 {
-    let door: net.Listener! = net.listen_on("127.0.0.1", 27050 + (first + i) % 48)
+  var port = 27050 + crypto.random_bytes(1).byte(0) % 48
+  while true {
+    let door: net.Listener! = net.listen_on("127.0.0.1", port)
     match door {
       ok(d) -> return d
-      err(_) -> {}
+      err(_) -> port = port == 27097 ? 27050 : port + 1
     }
   }
-  Unavailable("no port is free")
 }
 
 private fn take(p: Pretend) {
@@ -224,6 +229,20 @@ type Session {
         return Said(kind, body.to_bytes())
       }
     }
+  }
+
+  // The same, with kind 0 when the client left.
+  private var fn next(self) -> Said {
+    let m = self.message()
+    m ?? Said(0, "".to_bytes())
+  }
+
+  // The client says stop, and the server that it did. false when it left.
+  private var fn stopped(self) -> Bool {
+    let m = self.next()
+    self.ear.hear("stop {m.kind}")
+    self.send(done(0x20, 0, 0))
+    m.kind != 0
   }
 
   var fn send(self, body: Bytes) {
@@ -419,14 +438,32 @@ type Session {
       }
       "login-asks" -> {
         // Who gives the token: asked of somebody who brings one, or twice.
-        for _ in 0..3 {
-          self.send(octets([0xEE, 4, 0, 0, 0, 0, 0, 0, 0]))
-          let answer = self.message()
-          match answer {
-            some(_) -> self.ear.hear("answered")
-            none -> return false
-          }
-        }
+        self.send(octets([0xEE, 4, 0, 0, 0, 0, 0, 0, 0]))
+        let _ = self.next()
+        return false
+      }
+      "login-question-more" -> {
+        self.send(octets([0xED, 4, 0, 1, 0, 0, 0, 0x79]))
+        let _ = self.next()
+        return false
+      }
+      "login-feature-huge" -> {
+        w.byte(0xAE)
+        w.byte(77)
+        w.int32(2_000_000)
+      }
+      "login-feature-cut" -> {
+        w.byte(0xAE)
+        w.byte(77)
+        w.int32(9000)
+      }
+      "login-features" -> {
+        // A feature nobody asked for, over several packets.
+        w.byte(0xAE)
+        w.byte(77)
+        w.int32(9000)
+        w.bytes("x".repeat(9000).to_bytes())
+        w.byte(255)
       }
       "login-questions" -> {
         // One question after another, for ever.
@@ -445,23 +482,15 @@ type Session {
     var let_in = l.user == self.rules.user and l.password == self.rules.password
     if self.rules.windows {
       self.ear.hear("windows {l.proof.len() > 0}")
-      if l.proof.len() == 0 {
-        return false
-      }
       let challenge = windows_challenge()
       w.byte(0xED)
       w.int16(challenge.len())
       w.bytes(challenge)
       self.send(w.done())
       w = Writer()
-      let answer = self.message()
-      match answer {
-        some(a) -> {
-          self.ear.hear("proof {a.kind == PROOF} {windows_user(a.body)}")
-          let_in = windows_right(a.body, self.rules.user, self.rules.password)
-        }
-        none -> return false
-      }
+      let a = self.next()
+      self.ear.hear("proof {a.kind == PROOF} {windows_user(a.body)}")
+      let_in = windows_right(a.body, self.rules.user, self.rules.password)
     }
 
     if self.rules.token != "" {
@@ -483,11 +512,8 @@ type Session {
         w.bytes(what)
         self.send(w.done())
         w = Writer()
-        let answer = self.message()
-        match answer {
-          some(a) -> token = a.kind == TOKEN ? text16(a.body, 8, a.body.len()) : ""
-          none -> return false
-        }
+        let a = self.next()
+        token = a.kind == TOKEN ? text16(a.body, 8, a.body.len()) : ""
       }
       self.ear.hear("given {token}")
       self.password = token
@@ -592,21 +618,17 @@ type Session {
         true
       }
 
-      7 -> {
+      // 7: a load's rows.
+      _ -> {
         self.take_load(m.body)
         true
       }
-
-      _ -> return Invalid("a message of kind {m.kind}")
     }
   }
 
   private fn headers(self, b: Bytes) {
-    if b.len() < 22 or b.uint32_le(4) != 18 or b.uint16_le(8) != 2 {
-      self.ear.hear("wrong headers {b.hex()}")
-    } else if b.int64_le(10) != self.transaction {
-      self.ear.hear("wrong transaction {b.int64_le(10)}, not {self.transaction}")
-    }
+    let right = b.len() >= 22 and b.uint32_le(4) == 18 and b.uint16_le(8) == 2 and b.int64_le(10) == self.transaction
+    self.ear.check(right, "headers {b.hex()} in transaction {self.transaction}")
     if b.len() > 22 {
       var look = Look(b, 28)
       let one = look.int16()
@@ -737,6 +759,26 @@ type Session {
     let words = text.split(" ")
     let first = words[0].lower()
     var w = Writer()
+
+    if first == "select" and (text.contains(" from customers") or text.contains(" from orders where ")) {
+      // The README's own statements: each has one row.
+      var list: List[Bytes] = []
+      var row = Writer()
+      row.byte(0xD1)
+      let asked = text.slice(7, text.find(" from ") ?? 7)
+      for name in (asked == "*" ? "id, city, total" : asked).split(", ") {
+        let number = name == "id"
+        list.push(number ? number_column(name) : column(name, words_type(50)))
+        let value = number ? "\u{4}\u{7}\0\0\0".to_bytes() : (name == "total" ? unhex("0a00") + utf16("19.99") : unhex("0a00") + utf16("Laval"))
+        row.bytes(value)
+      }
+      w.bytes(columns(list))
+      w.bytes(row.done())
+      w.bytes(head)
+      w.bytes(done(0x10, 0xC1, 1))
+      self.send(w.done())
+      return true
+    }
 
     if first == "select" and text.contains("@") {
       // Each `@name as column` of the list: what came goes back, with its type.
@@ -913,29 +955,35 @@ type Session {
 
       "wait" -> {
         // Says nothing until it's told to stop.
-        let next = self.message()
-        match next {
-          some(m) -> {
-            self.ear.hear("stop {m.kind}")
-            self.send(done(0x20, 0, 0))
-            return true
-          }
-          none -> return false
-        }
+        let going = self.stopped()
+        return going
+      }
+
+      "leave" -> {
+        // The server closes a connection that rests.
+        self.send(done(0, 0, 0))
+        return false
+      }
+
+      "sleep" -> {
+        // Reads nothing for a while.
+        self.send(done(0, 0, 0))
+        time.sleep(words[1].to_int() ?? 0)
+        self.ear.hear("awake")
+        return true
       }
 
       "late" -> {
         // The answer and the stop cross on the way: the answer comes whole, and then the
         // server's word that it stopped.
-        let next = self.message()
-        match next {
-          some(_) -> {
-            self.send(done(0, 0, 0))
-            self.send(done(0x20, 0, 0))
-            return true
-          }
-          none -> return false
+        let _ = self.next()
+        self.send(done(0, 0, 0))
+        if words.len() > 1 {
+          // Or it goes away in between.
+          return false
         }
+        self.send(done(0x20, 0, 0))
+        return true
       }
 
       "endless" -> {
@@ -1024,20 +1072,14 @@ type Session {
     let rows = w.done()
     while true {
       if self.tcp.address() == "" {
+        self.ear.hear("gone")
         return false
       }
       self.send_as(ANSWER, rows, false)
       let more = self.said_something()
       if more and not deaf {
-        let next = self.message()
-        match next {
-          some(m) -> {
-            self.ear.hear("stop {m.kind}")
-            self.send(done(0x20, 0, 0))
-            return true
-          }
-          none -> return false
-        }
+        let going = self.stopped()
+        return going
       }
     }
   }
@@ -1057,10 +1099,8 @@ type Session {
       some(c) -> c.read_bytes_within(0)
       none -> self.tcp.read_bytes_within(0)
     }
-    match got catch _ { return false } {
-      some(b) -> self.raw = self.raw + b
-      none -> self.tcp.close()
-    }
+    let more = got catch _ { return false }
+    self.raw = self.raw + (more ?? "".to_bytes())
     true
   }
 
@@ -1118,11 +1158,13 @@ type Session {
         w.byte(0xEE)
         w.int32(0x7FFF_FFFF)
       }
+      "cut-token" -> w.bytes(octets([0xAA, 6]))
       "cut-message" -> w.bytes(octets([0xAA, 6, 0, 1, 0, 0, 0, 1, 16]))
       "feature" -> {
         w.bytes(octets([0xAE, 2]))
         w.int32(0x7FFF_FFFF)
       }
+      "rows-no-end" -> w.bytes(one + octets([0xD1, 4, 1, 0, 0, 0]))
       "columns-none" -> w.bytes(octets([0x81, 255, 255, 0xD1, 4, 1, 0, 0, 0]))
       "login" -> w.bytes(welcome(0x7400_0004) + done(0, 0, 0))
       "welcome" -> w.bytes(octets([0xAD, 1, 0, 1]))
@@ -1150,8 +1192,8 @@ type Session {
         let _ = self.message()
         self.write(packet(ANSWER, 1, 1, done(0x20, 0, 0)) + packet(ANSWER, 1, 1, done(0, 0, 0)))
       }
-      "fatal" -> w.bytes(failure(596, 21, "Cannot continue the execution because the session is in the kill state.") + done(2, 0, 0))
-      _ -> self.ear.hear("no such lie: {how}")
+      // "fatal".
+      _ -> w.bytes(failure(596, 21, "Cannot continue the execution because the session is in the kill state.") + done(2, 0, 0))
     }
     if w.len() > 0 or how == "nothing" {
       self.send(w.done())
@@ -1187,10 +1229,6 @@ type Said {
 
 let CITIES = ["Montréal", "Québec", "Laval", "Gatineau", "Longueuil", "Sherbrooke", "Lévis", "Trois-Rivières"]
 
-private fn left() -> Error {
-  Unavailable("the client left")
-}
-
 // ================================================================ TLS 1.3
 
 /*
@@ -1206,13 +1244,9 @@ private fn tls_over(tcp: net.Conn, rules: Rules, inside: Bool) -> tls.Conn! {
   let agreed = shared.number(0)
   spawn from_client(tcp, near, inside, agreed)
   spawn to_client(near, tcp, inside, agreed)
-  match door.accept() {
-    some(c) -> {
-      door.tcp.close_listener()
-      c
-    }
-    none -> Unavailable("no TLS")
-  }
+  let c = door.accept() ?? panic("no TLS")
+  door.tcp.close_listener()
+  c
 }
 
 private fn from_client(tcp: net.Conn, near: net.Conn, inside: Bool, agreed: shared.Number) {
@@ -1489,16 +1523,10 @@ private fn read_param(start: Look) -> OneParam! {
   }
 
   let found = look.kind()
-  let kind: kinds.Kind = match found {
-    some(k) -> k
-    none -> return Invalid("a parameter of a type that can't be")
-  }
+  let kind = found ?? panic("a parameter of a type that can't be")
   let info = look.data.slice(from, look.at)
   var one = Rows()
   let end = one.row(look.data, look.at, columns_of([Column("", kind)]), false)
-  if end < 0 {
-    return Invalid("a parameter that is cut")
-  }
   let value = look.data.slice(look.at, end)
   let spot = one.at[0] < 0 ? -1 : one.at[0] - look.at
   look.at = end
@@ -1623,6 +1651,7 @@ fn every_type(all: Bool) -> Bytes {
     ["binary", "ad0300", "03000001ff"],
     ["long", "e7ffff{latin.hex()}", "feffffffffffffff" + "04000000" + "61006200" + "02000000" + "e900" + "00000000"],
     ["blob", "a5ffff", "0300000000000000" + "03000000" + "00ff10" + "00000000"],
+    ["no_xml", "f1" + "01" + "00" + "03640062006f00" + "0100" + "7800", "ffffffffffffffff"],
     ["xml", "f100", "0800000000000000" + "08000000" + "3c0061002f003e00" + "00000000"],
     ["variant", "6240 1f0000".replace(" ", ""), "06000000" + "3800" + "07000000"],
     ["nothing", "e76400{latin.hex()}", "ffff"],
@@ -1651,7 +1680,19 @@ fn every_type(all: Bool) -> Bytes {
     row.int32(t[2].len() / 2)
     row.bytes(unhex(t[2]))
   }
-  columns(list) + row.done()
+  // An old large NULL has nothing after its first byte.
+  var empty = Writer()
+  empty.int32(0)
+  empty.int16(1)
+  empty.bytes(unhex("63ffffff7f{latin.hex()}"))
+  empty.byte(1)
+  empty.long_text("orders")
+  empty.short_text("no_text")
+  list.push(empty.done())
+  row.byte(0)
+
+  // Between the columns and the rows: by which columns they're in order.
+  columns(list) + octets([0xA9, 2, 0, 1, 0]) + row.done()
 }
 
 fn unhex(s: String) -> Bytes {

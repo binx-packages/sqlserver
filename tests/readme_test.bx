@@ -1,0 +1,136 @@
+/*
+  The README's examples, as they are there, against the pretend server.
+*/
+
+import sqlserver
+import time
+import tests.pretend.{Rules, start}
+
+type Customer {
+  id: Int
+  name: String
+}
+
+type Order {
+  id: Int
+  total: Decimal
+}
+
+fn test_the_first_example() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+
+  let city = "Montréal"
+  let found: List[Customer] = db.query("select id, name from customers where city = {city}")?
+  for c in found {
+    assert_eq("{c.id}: {c.name}", "7: Laval")
+  }
+
+  db.close()
+  p.stop()
+}
+
+fn test_settings_in_a_program() -> ! {
+  let p = start(Rules())?
+  let password = "p@ss;w0rd é"
+
+  let cfg = sqlserver.settings("Server=localhost,{p.port};Database=shop;User ID=app;Certificate=tests/data/ca.pem")?
+  var mine = cfg.with_start("set lock_timeout 5000")
+  mine.password = password
+  let db = mine.open()?
+
+  db.close()
+  p.stop()
+}
+
+fn test_queries() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let id = 7
+  let total = 19.99
+  let since = time.now()
+
+  let city = "Laval"
+  let orders: List[Order] = db.query("select id, total from orders where city = {city}")?
+  let one: Order = db.one("select id, total from orders where id = {id}")?
+  let gone = db.exec("delete from orders where city = {city}")?
+  let new = db.insert("insert into orders (city, total) values ({city}, {total})")?
+  assert_eq("{orders.len()} {one.total} {gone} {new}", "1 19.99 7 42")
+
+  let found = db.query_with("select * from orders where id = @id and at > @since", [
+    sqlserver.integer(42).named("id"),
+    sqlserver.datetime2(since).named("since"),
+  ])?
+  assert_eq(found[0].string("city") ?? "", "Laval")
+  assert_eq(db.query("select id from orders where city = ?", ["Laval"])?.len(), 1)
+  assert_eq(sqlserver.identifiers(["dbo", "orders"])?, "[dbo].[orders]")
+  db.close()
+  p.stop()
+}
+
+fn test_a_transaction() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let product = "sirop"
+
+  db.transaction(fn(tx) -> ! {
+    tx.exec("update stock set left = left - 1 where product = {product}")?
+    tx.exec("insert into orders (product) values ({product})")?
+  })?
+
+  assert_eq(p.ear.each("transaction "), ["5 0", "7 0"])
+  db.close()
+  p.stop()
+}
+
+fn test_a_procedure_and_a_table() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+
+  let called = db.call("dbo.close_order", [
+    sqlserver.integer(42).named("order"),
+    sqlserver.null_of(sqlserver.Money).named("total").out(),
+  ])?
+  assert_eq("{called.status ?? 0}: {called.output().decimal("total") ?? 0}", "5: 0")
+
+  db.run("create type dbo.Ids as table (id int primary key)")?
+  let ids = sqlserver.table("dbo.Ids", [[sqlserver.int32(1)], [sqlserver.int32(2)]])
+  let found = db.query_with("select * from orders where id in (select id from @ids)", [ids.named("ids")])?
+  assert_eq(found.len(), 1)
+  db.close()
+  p.stop()
+}
+
+fn test_a_prepared_statement() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+
+  let find = db.prepare("select id from orders where city = ?")?
+  for city in ["Laval", "Québec"] {
+    assert_eq("{city}: {find.fetch([city])?.len()}", "{city}: 1")
+  }
+  find.release()?
+  db.close()
+  p.stop()
+}
+
+fn test_a_load() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+
+  let count = db.bulk("dbo.orders", ["id", "city"], [
+    [sqlserver.integer(1), sqlserver.text("Laval")],
+    [sqlserver.integer(2), sqlserver.text("Québec")],
+  ])?
+  assert_eq(count, 2)
+
+  let first = [[sqlserver.integer(1), sqlserver.text("Laval")]]
+  let second = [[sqlserver.integer(2), sqlserver.text("Québec")]]
+  var load = db.bulk_into("dbo.orders", ["id", "city"], sqlserver.BulkOptions(table_lock: true))?
+  load.add(first)?
+  load.add(second)?
+  let all = load.done()?
+  assert_eq(all, 2)
+  db.close()
+  p.stop()
+}

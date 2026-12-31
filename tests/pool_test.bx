@@ -140,6 +140,11 @@ fn test_broken_connections_are_replaced() -> ! {
   assert_eq(db.query("numbers 1")?.len(), 1)
   assert_eq(p.ear.times("connected"), 2)
 
+  // The server closed it while it rested: the pool gives another.
+  let _ = db.query("leave")?
+  time.sleep(200)
+  assert_eq(db.query("numbers 1")?.len(), 1)
+
   // The server went away meanwhile: found before the question goes.
   assert(why(db.with_timeout(100).query("trick drop")) != "it worked")
   assert_eq(db.query("numbers 1")?.len(), 1)

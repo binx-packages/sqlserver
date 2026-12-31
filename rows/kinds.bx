@@ -27,7 +27,6 @@ let VARBINARY = 0xA5
 let VARCHAR = 0xA7
 let BINARY = 0xAD
 let NVARCHAR = 0xE7
-let NCHAR = 0xEF
 let UDT = 0xF0
 let XML = 0xF1
 let TABLE = 0xF3

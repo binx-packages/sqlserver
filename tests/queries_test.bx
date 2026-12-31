@@ -63,6 +63,24 @@ fn test_rows_fill_a_type() -> ! {
   p.stop()
 }
 
+type WrongMoment {
+  price: time.Time
+}
+
+fn test_money_is_no_moment() -> ! {
+  let p = start(Rules())?
+  let db = p.connect()?
+  let wrong: WrongMoment! = db.one("types")
+  assert(why(wrong).contains("can't be read as"))
+
+  // A text that says one is.
+  let day = "1842-05-17"
+  let right: WrongMoment = db.one("select {day} as price")?
+  assert_eq(right.price.format("YYYY-MM-DD"), day)
+  db.close()
+  p.stop()
+}
+
 fn test_every_type_that_comes() -> ! {
   let p = start(Rules())?
   let db = p.connect()?
@@ -138,7 +156,10 @@ fn test_every_type_that_comes() -> ! {
     some(_) -> assert(false)
     none -> {}
   }
-  assert_eq(row.columns_of().len(), 34)
+  assert_eq(row.columns_of().len(), 36)
+  assert_eq(row.string("no_xml"), none)
+  assert_eq(row.string("no_text"), none)
+  assert_eq(db.one("types_plain")?.columns_of().len(), 33)
   db.close()
   p.stop()
 }
@@ -426,6 +447,9 @@ fn test_procedures() -> ! {
   assert_eq(called.rows()[0].int("id") ?? 0, 7)
   assert_eq(db.call("[my schema].\"say \"\"hi\"\"\"", [sqlserver.text("x")])?.status ?? 1, 0)
   assert_eq(p.ear.last("call "), "[my schema].[say \"hi\"] =x")
+
+  let _ = db.call("keep", [sqlserver.xml("<a/>").named("doc")])?
+  assert_eq(p.ear.last("call "), "[keep] doc=<a/>")
 
   for name in ["dbo.x; drop table y", "[never", "a.b.c.d.e", "[a]b", "", "a..b"] {
     assert(why(db.call(name, [])).starts_with("sqlserver: "))

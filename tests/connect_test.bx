@@ -225,9 +225,14 @@ fn test_answers_to_the_login_that_make_no_sense() -> ! {
     ["login-rows", "rows in the answer"],
     ["login-question", "no place here"],
     ["login-drop", "closed the connection"],
+    ["login-feature-cut", "nded"],
+    ["login-feature-huge", "a feature that is too long"],
+    ["login-question-more", "no place here"],
   ] {
     assert(refusal(Rules(trick: t[0]), "")?.contains(t[1]))
   }
+  // What nobody asked for, and isn't wrong, is passed over.
+  assert_eq(refusal(Rules(trick: "login-features"), "")?, "it worked")
   assert(refusal(Rules(packet_size: "60000"), "")?.contains("size of packets"))
   assert(refusal(Rules(packet_size: "8"), "")?.contains("size of packets"))
 }
@@ -239,6 +244,9 @@ fn test_silence_ends_at_the_time_limit() -> ! {
     assert(said != "it worked")
     assert(time.now_ms() - began < 4000)
   }
+
+  // The pretend server sees that the client left.
+  time.sleep(200)
 }
 
 fn test_an_address_where_nobody_is() -> ! {
@@ -363,6 +371,10 @@ fn test_a_login_of_your_own() -> ! {
   })
   cfg.open()?.close()
   assert_eq(steps.get(), 2)
+  let more = start(Rules(trick: "login-question-more"))?
+  let one = sqlserver.settings("Server=localhost,{more.port};Certificate=tests/data/ca.pem")?.with_login(fn(_b) => octets([1]))
+  assert(why(one.open()).contains("follows its question"))
+  more.stop()
   assert(why(cfg.with_login(fn(_b) -> Bytes! { Invalid("no ticket") }).open()).contains("no ticket"))
   p.stop()
 

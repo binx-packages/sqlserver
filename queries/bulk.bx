@@ -8,7 +8,6 @@ import connection.packets.{BULK, garbled, packet}
 import connection.writing.{Writer}
 import pool.lending.{borrow_for, give_back_after, lent_out}
 import queries.answers.{Outcome}
-import queries.asking.{IDLE, SENDING}
 import queries.names.{identifier, identifiers, parts_of}
 import pool.pooling.{Ask}
 import rows.cells.{shown}
@@ -117,9 +116,7 @@ extend Conn {
     let _ = self.ran_here("insert bulk {into} ({defined.join(", ")}){with_options(options)?}", [], none)?
 
     // The rows' message begins: the connection is this load's.
-    if not self.live.busy.swap(IDLE, SENDING) {
-      return Conflict("sqlserver: this connection is in the middle of another question")
-    }
+    self.take_turn()?
     var w = Writer()
     w.byte(0x81)
     w.int16(cols.count)

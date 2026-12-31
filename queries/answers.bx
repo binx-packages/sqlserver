@@ -74,11 +74,8 @@ type Outcome {
 
   // The first output, when it's a number: a prepared statement's.
   fn first_number(self) -> Int? {
-    if self.outputs.len() == 0 {
-      return none
-    }
     let row = self.output()
-    row.block.spot(0, 0) < 0 ? none : row.block.int_at(row.block.spot(0, 0), 0)
+    self.outputs.len() == 0 or row.block.spot(0, 0) < 0 ? none : row.block.int_at(row.block.spot(0, 0), 0)
   }
 
   var fn add_output(self, o: Outgoing) {

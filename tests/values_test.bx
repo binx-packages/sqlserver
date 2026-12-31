@@ -101,6 +101,9 @@ fn test_values_that_do_not_fit() {
   assert(wire(sqlserver.blob(octets([1])), short).contains("it's bytes"))
   assert(wire(sqlserver.text("x"), Kind(kinds.VARBINARY, kinds.Medium, 0, 10)).contains("isn't bytes"))
   assert(wire(sqlserver.text("x"), Kind(kinds.INTN, kinds.Small, 4, 4)).contains("whole number"))
+  let whole = Kind(kinds.INTN, kinds.Small, 4, 4)
+  assert(wire(sqlserver.blob(octets([1])), whole).contains("it's bytes"))
+  assert(wire(sqlserver.table("dbo.Ids", []), whole).contains("whole number"))
   assert(wire(sqlserver.decimal(1.5), Kind(kinds.INTN, kinds.Small, 4, 4)).contains("whole number"))
   assert(wire(sqlserver.integer(2), Kind(kinds.BITN, kinds.Small, 1, 1)).contains("neither 0 nor 1"))
   assert(wire(sqlserver.text("x"), Kind(kinds.FLOATN, kinds.Small, 8, 8)).contains("isn't a number"))
@@ -112,6 +115,7 @@ fn test_values_that_do_not_fit() {
 // A value goes into a column of another type by its text, as in a load.
 fn test_one_type_in_another() {
   let int4 = Kind(kinds.INTN, kinds.Small, 4, 4)
+  assert_eq(wire(sqlserver.blob(octets([1])), Kind(kinds.BINARY, kinds.Medium, 0, 4)), "010001")
   assert_eq(wire(sqlserver.text("7"), int4), "0407000000")
   assert_eq(wire(sqlserver.decimal(7.00), int4), "0407000000")
   assert_eq(wire(sqlserver.bit(true), int4), "0401000000")
@@ -207,6 +211,7 @@ fn test_code_pages() {
   assert_eq(by("00000000c6"), 936)
   assert_eq(by("00000000cc"), 874)
   assert_eq(by("1104d00000"), 932)
+  assert_eq(by("0504000000"), 1250)
   assert_eq(by("0408d00000"), 936)
   assert_eq(by("0404d00000"), 950)
   assert_eq(by("1a0c000000"), 1251)

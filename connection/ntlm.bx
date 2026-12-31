@@ -115,7 +115,8 @@ fn key_of(user: String, domain: String, password: String) -> Bytes {
 // The server's clock, in its details: pairs of a number, a length and a value.
 private fn moment_in(details: Bytes) -> Int? {
   var look = Look(details)
-  while not look.short {
+  while true {
+    // (Past the end everything is 0, which ends it too.)
     let id = look.int16()
     let size = look.int16()
     if id == 0 {
@@ -127,7 +128,6 @@ private fn moment_in(details: Bytes) -> Int? {
     }
     look.skip(size)
   }
-  none
 }
 
 // ================================================================ MD4

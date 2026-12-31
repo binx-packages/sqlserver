@@ -1,0 +1,208 @@
+/*
+  The same against a real server, when SQLSERVER_TEST has its address:
+
+    SQLSERVER_TEST="Server=localhost,1433;User ID=sa;Password=...;Certificate=ca.pem" \
+      binx test tests/real_test.bx
+
+  The account needs a database where it can make things: these tests work in the schema
+  `binx_test`, which they make, and take away at the end.
+*/
+
+import env
+import shared
+import sqlserver
+import time
+import connection.writing.{octets}
+import rows.values
+
+private fn why[T](got: T!) -> String {
+  match got {
+    ok(_) -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+type City {
+  id: Int
+  name: String
+  founded: time.Time
+  tax: Decimal
+  seen: time.Time?
+}
+
+fn test_a_real_server() -> ! {
+  match env.get("SQLSERVER_TEST") {
+    some(address) -> everything(address)?
+    none -> print("SQLSERVER_TEST isn't set: no real server was tried")
+  }
+}
+
+private fn clean(db: sqlserver.Conn) -> ! {
+  db.run_script("""
+    if object_id('binx_test.close_order') is not null drop procedure binx_test.close_order
+    go
+    if object_id('binx_test.cities') is not null drop table binx_test.cities
+    go
+    if object_id('binx_test.types') is not null drop table binx_test.types
+    go
+    if type_id('binx_test.Ids') is not null drop type binx_test.Ids
+    go
+    if schema_id('binx_test') is not null drop schema binx_test
+    """)?
+}
+
+private fn everything(address: String) -> ! {
+  let db = sqlserver.connect(address)?
+  print("SQL Server {db.server_version()}, encrypted: {db.encrypted()}")
+  clean(db)?
+  db.run_script("""
+    create schema binx_test
+    go
+    create table binx_test.cities (id int identity primary key, name nvarchar(50) unique, founded date not null, tax decimal(9, 4), seen datetimeoffset)
+    go
+    create table binx_test.types (
+      id int primary key, a bit, b tinyint, c smallint, d bigint, e real, f float, g money, h smallmoney, i decimal(38, 10),
+      j date, k time(7), l datetime2(7), m datetimeoffset(7), n datetime, o smalldatetime, p uniqueidentifier,
+      q varchar(20), r nvarchar(max), s varbinary(max), t xml, u char(4), v varchar(max), w sql_variant
+    )
+    go
+    create type binx_test.Ids as table (id int primary key)
+    go
+    create procedure binx_test.close_order @id int, @total money output, @word nvarchar(50) output as
+    begin
+      select @id as id
+      set @total = 19.99
+      set @word = @word + N' closed'
+      print 'closing'
+      return 5
+    end
+    """)?
+
+  rows_and_values(db)?
+  types(db)?
+  procedures(db)?
+  transactions(db)?
+  loads(db)?
+  time_and_stops(db)?
+  a_pool(address)?
+
+  clean(db)?
+  db.close()
+}
+
+private fn rows_and_values(db: sqlserver.Conn) -> ! {
+  let name = "Montréal ' -- 雪"
+  let founded = "1842-05-17"
+  let id = db.insert("insert into binx_test.cities (name, founded, tax) values ({name}, {founded}, {14.975})")?
+  assert_eq(id, 1)
+  let c: City = db.one("select * from binx_test.cities where name = {name}")?
+  assert_eq(c.name, name)
+  assert_eq(c.founded.format("YYYY-MM-DD"), "1842-05-17")
+  assert_eq("{c.tax}", "14.975")
+  assert(why(db.insert("insert into binx_test.cities (name, founded) values ({name}, {founded})")).contains("[2627]"))
+  assert(why(db.query("select nothing from binx_test.cities")).contains("[207]"))
+  assert_eq(db.results("select 1 as a; select 2 as b union all select 3")?.results.len(), 2)
+  assert_eq(db.results("print 'hello'")?.messages[0].text, "hello")
+}
+
+private fn types(db: sqlserver.Conn) -> ! {
+  let t = time.utc_moment(time.date_time(2026, 12, 31, 13, 45, 0).unix() * 1_000_000_000)
+  let long = "é雪".repeat(20_000)
+  let _ = db.exec_with(
+    "insert into binx_test.types values (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      sqlserver.bit(true), sqlserver.tinyint(255), sqlserver.int16(-2), sqlserver.integer(9_000_000_000), sqlserver.real(1.5),
+      sqlserver.real(-2.25), sqlserver.money(1234.5678), sqlserver.money(-1.5), sqlserver.decimal(-19.99), sqlserver.date(t),
+      sqlserver.clock(t), sqlserver.datetime2(t), sqlserver.moment(t.with_offset(-18000)), sqlserver.datetime(t), sqlserver.datetime(t),
+      sqlserver.guid("6f9619ff-8b86-d011-b42d-00c04fc964ff"), sqlserver.varchar("café"), sqlserver.text(long), sqlserver.blob(octets([0, 255])),
+      sqlserver.xml("<a>é</a>"), sqlserver.varchar("ab"), sqlserver.varchar("é".repeat(9000)), sqlserver.integer(7),
+    ],
+  )?
+  let row = db.one("select * from binx_test.types")?
+  for pair in [
+    ["a", "1"], ["b", "255"], ["c", "-2"], ["d", "9000000000"], ["e", "1.5"], ["f", "-2.25"], ["g", "1234.5678"], ["h", "-1.5000"],
+    ["i", "-19.9900000000"], ["j", "2026-12-31"], ["k", "13:45:00.0000000"], ["l", "2026-12-31 13:45:00.0000000"],
+    ["m", "2026-12-31 08:45:00.0000000 -05:00"], ["n", "2026-12-31 13:45:00.000"], ["o", "2026-12-31 13:45:00"],
+    ["p", "6f9619ff-8b86-d011-b42d-00c04fc964ff"], ["q", "café"], ["r", long], ["t", "<a>é</a>"], ["u", "ab  "], ["v", "é".repeat(9000)], ["w", "7"],
+  ] {
+    assert_eq(row.string(pair[0]) ?? "NULL", pair[1])
+  }
+  assert_eq((row.bytes("s") ?? octets([])).hex(), "00ff")
+}
+
+private fn procedures(db: sqlserver.Conn) -> ! {
+  let called = db.call("binx_test.close_order", [
+    sqlserver.int32(42).named("id"),
+    sqlserver.null_of(values.Money).named("total").out(),
+    sqlserver.text("order").named("word").out(),
+  ])?
+  assert_eq(called.status ?? 0, 5)
+  assert_eq("{called.output().decimal("total") ?? 0}", "19.99")
+  assert_eq(called.output().string("word") ?? "", "order closed")
+  assert_eq(called.rows()[0].int("id") ?? 0, 42)
+  let ids = sqlserver.table("binx_test.Ids", [[sqlserver.int32(1)], [sqlserver.int32(2)]])
+  assert_eq(db.one_with("select sum(id) as n from @ids", [ids.named("ids")])?.int("n") ?? 0, 3)
+  let find = db.prepare("select ? as n")?
+  assert_eq(find.fetch(["a"])?[0].string("n") ?? "", "a")
+  assert_eq(find.fetch(["b"])?[0].string("n") ?? "", "b")
+  find.release()?
+}
+
+private fn transactions(db: sqlserver.Conn) -> ! {
+  let failed: Int! = db.transaction(fn(tx) -> Int! {
+    let _ = tx.run("delete from binx_test.types")?
+    Failed("on purpose")
+  })
+  assert_eq(why(failed), "on purpose")
+  assert_eq(db.query("select id from binx_test.types")?.len(), 1)
+  db.begin()?
+  db.savepoint("here")?
+  let _ = db.run("delete from binx_test.types")?
+  db.rollback_to("here")?
+  db.commit()?
+  assert_eq(db.query("select id from binx_test.types")?.len(), 1)
+  db.transaction_with(sqlserver.Serializable, fn(tx) -> ! {
+    assert_eq(tx.one("select transaction_isolation_level as n from sys.dm_exec_sessions where session_id = @@spid")?.int("n") ?? 0, 4)
+  })?
+  assert_eq(db.with_lock("binx_test", 1000, fn(_c) => 3)?, 3)
+}
+
+private fn loads(db: sqlserver.Conn) -> ! {
+  var rows: List[List[sqlserver.Value]] = []
+  for i in 0..20_000 {
+    rows.push([sqlserver.text("city {i}"), sqlserver.text("2026-12-31"), sqlserver.decimal(1.5)])
+  }
+  assert_eq(db.bulk("binx_test.cities", ["name", "founded", "tax"], rows)?, 20_000)
+  let count = shared.number(0)
+  db.each("select id, name from binx_test.cities", [], fn(_row) {
+    count.add(1)
+  })?
+  assert_eq(count.get(), 20_001)
+}
+
+private fn time_and_stops(db: sqlserver.Conn) -> ! {
+  assert(why(db.with_timeout(500).query("waitfor delay '00:00:20'")).contains("no answer in time"))
+  assert_eq(db.one("select 1 as n")?.int("n") ?? 0, 1)
+  let small: ! = db.each("select a.id from binx_test.cities a cross join binx_test.cities b", [], fn(row) -> ! {
+    if (row.int("id") ?? 0) > 10 {
+      return Failed("enough")
+    }
+  })
+  match small {
+    ok -> assert(false)
+    err(e) -> assert_eq(e.message, "enough")
+  }
+  assert_eq(db.one("select 1 as n")?.int("n") ?? 0, 1)
+}
+
+private fn a_pool(address: String) -> ! {
+  let db = sqlserver.pool(address, 2)?
+  let mine = db.acquire()?
+  let _ = mine.run("create table #mine (id int)")?
+  mine.close()
+  for _ in 0..4 {
+    // The session was cleaned: its temporary table is gone.
+    assert_eq(db.one("select object_id('tempdb..#mine') as n")?.int("n"), none)
+  }
+  db.close()
+}
