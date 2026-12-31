@@ -98,6 +98,7 @@ fn test_values_that_do_not_fit() {
   assert(wire(sqlserver.datetime(time.date_time(1899, 1, 1, 0, 0, 0)), minute).contains("before 1900"))
   let short = Kind(kinds.NVARCHAR, kinds.Medium, 0, 4)
   assert(wire(sqlserver.text("abc"), short).contains("too long"))
+  assert(wire(sqlserver.blob(octets([1, 2, 3])), Kind(kinds.VARBINARY, kinds.Medium, 0, 2)).contains("too long"))
   assert(wire(sqlserver.blob(octets([1])), short).contains("it's bytes"))
   assert(wire(sqlserver.text("x"), Kind(kinds.VARBINARY, kinds.Medium, 0, 10)).contains("isn't bytes"))
   assert(wire(sqlserver.text("x"), Kind(kinds.INTN, kinds.Small, 4, 4)).contains("whole number"))

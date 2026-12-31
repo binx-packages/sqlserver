@@ -72,6 +72,7 @@ What it does, in short:
 - [What isn't here](#what-isnt-here)
 - [Speed](#speed)
 - [Tests](#tests)
+- [License](#license)
 
 ## Connecting
 
@@ -200,7 +201,7 @@ Without a type, `Row` has `string`, `int`, `float`, `decimal`, `bool`, `bytes` a
 - **`sqlserver.null_value()`** is a NULL, and `sqlserver.null_of(sqlserver.VarBinary)` one of a type. Every type: `sqlserver.Type`.
 - **`value.secret()`** hides the value in every message, should the server repeat it.
 
-What doesn't fit (300 in a tinyint, three decimals in money of two, `2026-13-01`) is refused before it's sent, and the message doesn't repeat the value.
+What doesn't fit (300 in a tinyint, three digits after the point for a decimal(9, 2), `2026-13-01`) is refused before it's sent, and the message doesn't repeat the value.
 
 ## Transactions and locks
 
@@ -411,3 +412,28 @@ In the address, by any of the names that people write. The names in the settings
 
 ## Speed
 
+Measured with [bench/run.sh](bench/run.sh) on an Apple M1, against the pretend server of the tests: there is no TLS and no database, so this is the work of the driver and of the way to it. Nanoseconds for one, the best and the middle of 28 (seven turns, one program after the other, while the computer had other work). Rust is tiberius 0.12.3, Go is go-mssqldb 1.12.0.
+
+| best / middle | sqlserver | sqlserver, tuned | Rust | Go |
+|---|---|---|---|---|
+| A row into a type | 359 / 400 | 347 / 399 | 595 / 624 | 898 / 998 |
+| A question with two values | 35,014 / 38,786 | 33,580 / 39,048 | 32,182 / 39,384 | 45,680 / 52,606 |
+| A row of a bulk load | 372 / 416 | 225 / 266 | 234 / 245 | 641 / 663 |
+
+Tuned is built with `binx build --unchecked`, and loads [value after value](#bulk-loads) in place of with lists. A question is one trip there and back, and most of its time is the system's.
+
+## Tests
+
+`./test.sh` runs them, with every line of the package covered. They talk to [tests/pretend.bx](tests/pretend.bx), a server written from Microsoft's published specifications ([MS-TDS](https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/), [MC-SQLR](https://learn.microsoft.com/openspecs/windows_protocols/mc-sqlr/)): it knows a few statements, and many ways to lie.
+
+[interop/run.sh](interop/run.sh) checks that reading of the specification with two other clients, Go's go-mssqldb and Rust's tiberius: both log in to the pretend server, and read, write and load every type that they have. It needs Go and Rust.
+
+**No real SQL Server has been tried yet.** [tests/real_test.bx](tests/real_test.bx) is for one: it makes a schema `binx_test`, uses it, and takes it away.
+
+```sh
+SQLSERVER_TEST="Server=localhost,1433;User ID=sa;Password=...;Certificate=ca.pem" binx test tests/real_test.bx
+```
+
+## License
+
+[Apache License 2.0](LICENSE)
