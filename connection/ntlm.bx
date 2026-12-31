@@ -6,6 +6,7 @@
 
 import crypto
 import math
+import text
 import time
 import connection.packets.{garbled}
 import connection.reading.{Look}
@@ -109,7 +110,16 @@ fn authenticate_at(c: Challenge, account: String, password: String, workstation:
 
 // The key made from the password.
 fn key_of(user: String, domain: String, password: String) -> Bytes {
-  crypto.hmac_md5(md4(utf16(password)), utf16(user.upper() + domain))
+  crypto.hmac_md5(md4(utf16(password)), utf16(in_capitals(user) + domain))
+}
+
+// Letter by letter, as Windows does: André is ANDRÉ, and ß stays.
+private fn in_capitals(user: String) -> String {
+  var out: List[Int] = []
+  for c in text.code_points(user) {
+    out.push(text.upper_code_point(c))
+  }
+  text.from_code_points(out)
 }
 
 // The server's clock, in its details: pairs of a number, a length and a value.

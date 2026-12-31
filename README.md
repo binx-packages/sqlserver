@@ -142,7 +142,7 @@ let city = "Laval"
 let orders: List[Order] = db.query("select id, total from orders where city = {city}")?
 let one: Order = db.one("select id, total from orders where id = {id}")?
 let gone = db.exec("delete from orders where city = {city}")?
-let id = db.insert("insert into orders (city, total) values ({city}, {total})")?
+let number = db.insert("insert into orders (city, total) values ({city}, {total})")?
 ```
 
 | | |
@@ -357,7 +357,7 @@ Nothing here needs a word from you, and each has a test that attacks it.
 | **Secrets aren't repeated** | The password, the token and every value marked `secret()` are hidden in what the server says back, also in other letters, and as hexadecimal, base64 or a URL has them. `dump` hides them in the settings |
 | **What a server says is limited** | A row, an answer, its results, messages, and time: [each a setting](#every-setting). Every length is checked against what came, and what makes no sense ends the connection |
 | **Control characters** | A server's messages have none left when they get to a log |
-| **Sent on to another server** | Followed once, over TCP, to a name that can be a host's; it has to show its own certificate before it gets the login. `follow_routing=no` refuses |
+| **Sent on to another server** | Followed once, over TCP, to a name that can be a host's; it has to show its own certificate before it gets the login. `follow_routing=no` refuses. With `encrypt=login-only` it never is: that answer comes in the open, and anybody on the way could write it to have the password sent to them |
 | **The SQL Browser** | Anyone can answer in its place: only the port is believed, for the instance that was asked for, and whoever is there still has to show the certificate |
 | **Windows accounts** | NTLM version 2 only, inside TLS only. (Version 1 is broken.) |
 

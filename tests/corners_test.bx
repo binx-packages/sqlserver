@@ -12,6 +12,7 @@ import connection.browser.{instances}
 import connection.login.{read_giver}
 import connection.ntlm
 import connection.reading.{Look}
+import connection.server_errors.{clean}
 import connection.links
 import connection.packets.{Incoming}
 import connection.tunnel.{bring_down, meet, send_up, shows, sure, there}
@@ -609,4 +610,20 @@ fn test_loads_that_break() -> ! {
     err(e) -> assert(e.message.contains("closed"))
   }
   q.stop()
+}
+
+// A password with a tab or a new line: a message has its control characters taken out,
+// and the password is hidden before that too.
+fn test_secrets_with_control_characters_are_hidden() {
+  for secret in ["beans\tand water", "beans\nand\u{1}water", "beans\u{85}and water"] {
+    for text in ["login failed: {secret}", "login failed: {without_marks(secret)}"] {
+      let said = clean(text, [secret])
+      assert(said.contains("[hidden]"))
+      assert(not said.contains("beans"))
+    }
+  }
+}
+
+fn without_marks(s: String) -> String {
+  clean(s, [])
 }

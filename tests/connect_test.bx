@@ -322,6 +322,8 @@ fn test_a_token_that_the_server_says_nothing_about() -> ! {
 // MS-NLMP 4.2.4: NTLM version 2, with its published answers.
 fn test_ntlm_against_its_published_example() -> ! {
   assert_eq(ntlm.key_of("User", "Domain", "Password").hex(), "0c868a403bfd7a93a3001ef22ef02e3f")
+  // A name with an accent goes in capitals too (computed with OpenSSL's MD4).
+  assert_eq(ntlm.key_of("André", "MTL", "sirop d'érable").hex(), "0b4f3924c39357ad887cca4f7d301d98")
   assert_eq(ntlm.md4("".to_bytes()).hex(), "31d6cfe0d16ae931b73c59d7e0c089c0")
   assert_eq(ntlm.md4("message digest".to_bytes()).hex(), "d9130a8164549fe818874806e1c7014b")
   assert_eq(ntlm.md4("12345678901234567890123456789012345678901234567890123456789012345678901234567890".to_bytes()).hex(), "e33b4ddc9c38f2199c3e7b164fcc0536")
@@ -405,6 +407,25 @@ fn test_the_login_is_sent_on_once() -> ! {
   round.stop()
   first.stop()
   last.stop()
+}
+
+// With login-only, the answer to the login comes in the open: anybody on the way can
+// write "it's over there", and own a certificate that is right for that name. The
+// password would go to them.
+fn test_nobody_on_the_way_sends_the_login_on() -> ! {
+  let thief = start(Rules())?
+  let first = start(Rules(encryption: 0, route: "localhost|{thief.port}"))?
+  assert(why(sqlserver.connect("{first.address()};encrypt=login-only")).contains("came in the open"))
+  assert_eq(first.ear.times("login"), 1)
+  assert_eq(thief.ear.times("login"), 0)
+  first.stop()
+
+  // From inside TLS it's the server's own word.
+  let whole = start(Rules(route: "localhost|{thief.port}"))?
+  whole.connect()?.close()
+  assert_eq(thief.ear.times("login"), 1)
+  whole.stop()
+  thief.stop()
 }
 
 // Whoever it's sent on to shows a certificate for its own name.

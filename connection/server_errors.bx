@@ -82,7 +82,9 @@ fn server_error(said: List[Message]) -> Error {
   log or the order of its letters, without the secrets, and not too long.
 */
 fn clean(text: String, secrets: List[String]) -> String {
-  let plain = hide(without_controls(text), secrets)
+  // A secret can have control characters itself: hidden as it is, and as it's shown.
+  let shown = secrets.map(fn(s) => without_controls(s)).filter(fn(s) => s.trim() != "")
+  let plain = hide(without_controls(hide(text, secrets)), shown)
   plain.len() > LONGEST_TEXT ? (plain.slice(0, LONGEST_TEXT).to_bytes().to_string_lossy() + "...") : plain
 }
 

@@ -124,6 +124,11 @@ private fn attempt(cfg: Config, deadline: Int, hops: Int) -> Conn! {
       if not cfg.follow_routing {
         return Unavailable("sqlserver: the server sends the login on to {place.host}:{place.port}, and follow_routing=no")
       }
+      if cfg.encrypt.text() == "login-only" and not got.closed {
+        // Anybody on the way could have written it, and have a certificate for the name
+        // that it says: the password would go to them.
+        return Unavailable("sqlserver: the server sends the login on to {place.host}:{place.port}, and with encrypt=login-only that came in the open, where anybody on the way can write it: use encrypt=yes, or give that address")
+      }
       if hops > 0 {
         return Unavailable("sqlserver: a server sent the login on, and the next one did too: not followed twice")
       }
@@ -279,6 +284,9 @@ type Route {
 type Entered {
   conn: Conn
   route: Route?
+
+  // The answer came inside TLS.
+  closed: Bool
 }
 
 private fn enter(cfg: Config, tcp: net.Conn, name: String, proofs: Proofs, deadline: Int) -> Entered! {
@@ -502,7 +510,7 @@ private fn logged_in(cfg: Config, link: Link, proofs: Proofs, most: Int, deadlin
     some(_) -> {}
     none -> conn.begin_session()?
   }
-  Entered(conn, route)
+  Entered(conn, route, link.encrypted())
 }
 
 // The token, for a server that says who gives it: asked once, of a login that offered.

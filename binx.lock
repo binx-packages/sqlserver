@@ -10,6 +10,11 @@
       "version": "v0.1.0",
       "commit": "fa6483163891aeeb8bf3a49c15b942b345d950ff",
       "sha256": "a930d6a365dbf3d06527fb9957b0e0507fbeff37564f4f8d6c7db0808d29a097"
+    },
+    "github.com/binx-packages/text": {
+      "version": "v0.1.1",
+      "commit": "757bb72f9f95add1ee5171785027eb221fdfd144",
+      "sha256": "9e64cbe56b505c0cc33293a45b77acf4a651e95a04df22397b8712c9e8553bea"
     }
   }
 }
