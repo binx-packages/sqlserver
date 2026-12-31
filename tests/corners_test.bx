@@ -368,7 +368,7 @@ fn test_records_that_come_in_halves() -> ! {
   // Up: each whole record of the handshake in a packet, and then as they are.
   let near = pair()?
   let server = pair()?
-  spawn up(near, server, 0)
+  let going_up = spawn up(near, server, 0)
   near.a.write_bytes(unhex("1603030002aa"))
   time.sleep(100)
   near.a.write_bytes(unhex("bb"))
@@ -377,11 +377,12 @@ fn test_records_that_come_in_halves() -> ! {
   assert_eq(come(server.b, 6)?, "1703030001cc")
   near.a.close()
   assert_eq(come(server.b, 1)?, "gone")
+  let _ = going_up.wait()
 
   // Down: packets in halves, a header in halves, and then a record.
   let other = pair()?
   let from = pair()?
-  spawn down(from, other)
+  let going_down = spawn down(from, other)
   from.b.write_bytes(unhex("0401"))
   time.sleep(100)
   from.b.write_bytes(unhex("000a00000100"))
@@ -392,15 +393,19 @@ fn test_records_that_come_in_halves() -> ! {
   assert_eq(come(other.a, 6)?, "1703030001cc")
   from.b.close()
   assert_eq(come(other.a, 1)?, "gone")
+  let _ = going_down.wait()
 }
 
 fn test_a_handshake_whose_packets_lie() -> ! {
   for bad in ["0401000700000100", "9901000900000100aa"] {
     let near = pair()?
     let from = pair()?
-    spawn down(from, near)
+    let going = spawn down(from, near)
     from.b.write_bytes(unhex(bad))
+    // Both sides close, and the work is over.
     assert_eq(come(near.a, 1)?, "gone")
+    assert_eq(come(from.b, 1)?, "gone")
+    let _ = going.wait()
   }
 }
 
