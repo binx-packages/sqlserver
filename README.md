@@ -36,7 +36,7 @@ fn main() -> ! {
 }
 ```
 
-> **It hasn't been tried on a real server yet.** Its tests talk to a server that only pretends, written from Microsoft's published specifications, and Go's and Rust's own clients were tried against that same server, so that two other readings of the specification agree with this one. `SQLSERVER_TEST` runs [the tests on a real server](#tests). Please say what you find.
+> **Tried on a real server:** SQL Server 2022 (16.0.4335, on Linux), with encryption: every type, procedures, transactions, bulk loads, time limits and the pool, on 2027-01-01. The tests that run each time talk to a server that pretends, written from Microsoft's published specifications, and Go's and Rust's own clients were tried against it too. `SQLSERVER_TEST` runs [the same tests on your own server](#tests). Azure SQL and older versions haven't been tried: please say what you find.
 
 What it does, in short:
 

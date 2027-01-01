@@ -138,10 +138,11 @@ type OldTls {
     self.said.append(flight.to_bytes())
     self.send([plain_record(0x16, flight.to_bytes())])
 
-    // The client's half of the key, and its first closed message.
+    // The client's half of the key, and its first closed message. As with the real one, the
+    // change and the end come in the same message as the key.
     let answer = self.record()
     let half = answer ?? "".to_bytes()
-    if half.len() < 38 or half.byte(0) != 0x16 or half.byte(1) != 16 {
+    if half.len() < 38 or half.byte(0) != 0x16 or half.byte(1) != 16 or self.inside and self.records.len() == 0 {
       return false
     }
     self.said.append(half.slice(1, half.len()))

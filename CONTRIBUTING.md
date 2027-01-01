@@ -6,7 +6,7 @@ Thanks for helping! sqlserver is BinX's client of Microsoft SQL Server and Azure
 
 Questions and open-ended ideas go to the [discussions board](https://github.com/orgs/binx-lang/discussions), shared by every BinX repository. For a bug or a concrete change, use the issue forms: they ask for what's needed to act on it (the smallest example, `binx --version`, your system). Search the issues first; it may already be there. A security problem goes to GitHub's private [Report a vulnerability](https://github.com/binx-packages/sqlserver/security/advisories/new) form, never a public issue.
 
-What helps most now: running the tests on a real server (`SQLSERVER_TEST`, in the README) and saying what happened, with the server's version.
+What helps most now: running the tests (`SQLSERVER_TEST`, in the README) on Azure SQL, or on a SQL Server other than 2022, and saying what happened, with the server's version.
 
 ## Where things are
 

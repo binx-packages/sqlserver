@@ -283,7 +283,7 @@ fn test_a_server_that_does_not_read() -> ! {
   // The message is larger than what fits on the way.
   let p = start(Rules(encryption: 2))?
   let db = sqlserver.connect("{p.address()};encrypt=no;clear_password=yes")?
-  let _ = db.query("sleep 1500")?
+  let _ = db.query("sleep 4000")?
   let long = "é".repeat(10_000_000)
   assert(why(db.with_timeout(300).query("select {long} as a")).contains("didn't take the message in time"))
   assert(why(db.query("numbers 1")).contains("is closed"))
@@ -369,10 +369,10 @@ fn test_records_that_come_in_halves() -> ! {
   let near = pair()?
   let server = pair()?
   let going_up = spawn up(near, server, 0)
-  near.a.write_bytes(unhex("1603030002aa"))
+  near.a.write_bytes(unhex("160303000201"))
   time.sleep(100)
   near.a.write_bytes(unhex("bb"))
-  assert_eq(come(server.b, 15)?, "1201000f00000100" + "1603030002aabb")
+  assert_eq(come(server.b, 15)?, "1201000f00000100" + "160303000201bb")
   near.a.write_bytes(unhex("1703030001cc"))
   assert_eq(come(server.b, 6)?, "1703030001cc")
   near.a.close()
@@ -396,6 +396,26 @@ fn test_records_that_come_in_halves() -> ! {
   let _ = going_down.wait()
 }
 
+// The key, the change and the end of a handshake go in one message, however they come. In
+// several, a real SQL Server closed the connection: nobody could sign in.
+fn test_one_step_of_the_handshake_is_one_message() -> ! {
+  let near = pair()?
+  let server = pair()?
+  let going_up = spawn up(near, server, 0)
+  let parts = ["160303000210cc", "140303000101", "16030300020c0d"]
+  for part in parts {
+    near.a.write_bytes(unhex(part))
+    time.sleep(50)
+  }
+  assert_eq(come(server.b, 28)?, "1201001c00000100" + parts.join(""))
+
+  // An alert doesn't wait either.
+  near.a.write_bytes(unhex("15030300020228"))
+  assert_eq(come(server.b, 15)?, "1201000f00000100" + "15030300020228")
+  near.a.close()
+  let _ = going_up.wait()
+}
+
 fn test_a_handshake_whose_packets_lie() -> ! {
   for bad in ["0401000700000100", "9901000900000100aa"] {
     let near = pair()?
@@ -414,7 +434,7 @@ fn test_either_side_that_is_gone() -> ! {
   let near = pair()?
   let server = pair()?
   server.a.close()
-  send_up_of(near, server, "1603030001aa")
+  send_up_of(near, server, "160303000101")
   let second = pair()?
   let gone = pair()?
   gone.a.close()

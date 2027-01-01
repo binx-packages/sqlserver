@@ -98,7 +98,7 @@ private fn rows_and_values(db: sqlserver.Conn) -> ! {
   let c: City = db.one("select * from binx_test.cities where name = {name}")?
   assert_eq(c.name, name)
   assert_eq(c.founded.format("YYYY-MM-DD"), "1842-05-17")
-  assert_eq("{c.tax}", "14.975")
+  assert_eq("{c.tax}", "14.9750")
   assert(why(db.insert("insert into binx_test.cities (name, founded) values ({name}, {founded})")).contains("[2627]"))
   assert(why(db.query("select nothing from binx_test.cities")).contains("[207]"))
   assert_eq(db.results("select 1 as a; select 2 as b union all select 3")?.results.len(), 2)
@@ -137,7 +137,7 @@ private fn procedures(db: sqlserver.Conn) -> ! {
     sqlserver.text("order").named("word").out(),
   ])?
   assert_eq(called.status ?? 0, 5)
-  assert_eq("{called.output().decimal("total") ?? 0}", "19.99")
+  assert_eq("{called.output().decimal("total") ?? 0}", "19.9900")
   assert_eq(called.output().string("word") ?? "", "order closed")
   assert_eq(called.rows()[0].int("id") ?? 0, 42)
   let ids = sqlserver.table("binx_test.Ids", [[sqlserver.int32(1)], [sqlserver.int32(2)]])

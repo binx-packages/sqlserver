@@ -22,7 +22,11 @@ import connection.packets.{PRELOGIN, packet}
 
 // What a TLS record is, by its first byte.
 let CHANGE = 0x14
+let HANDSHAKE = 0x16
 let DATA = 0x17
+
+// The first message of a handshake.
+let HELLO = 1
 
 // A handshake's message in a packet: the most of it, and what a server's first packets
 // may carry.
@@ -149,10 +153,15 @@ fn shows(c: net.Conn, secret: Bytes) -> Bool {
 /*
   From here to the server. The handshake's records go in packets; the first one with
   data ends it. In TLS 1.3 that one is still the handshake's, and the next aren't.
+
+  Records that belong together go in one message: SQL Server closes the connection when
+  the key, the change and the end of a handshake come in several.
 */
 fn send_up(far: net.Conn, tcp: net.Conn, newer: shared.Number) {
   var held: List[Byte] = []
   var open = false
+  var ready: List[Byte] = []
+  var changed = false
 
   while not open {
     match far.read_bytes() {
@@ -165,26 +174,35 @@ fn send_up(far: net.Conn, tcp: net.Conn, newer: shared.Number) {
 
     // The records that are whole.
     var at = 0
-    var ready: List[Byte] = []
+    var full = false
     let all = held.to_bytes()
     while not open and all.len() - at >= 5 {
       let end = at + 5 + all.uint16_be(at + 3)
       if end > all.len() {
         break
       }
-      if all.byte(at) == DATA {
+      let kind = all.byte(at)
+      if kind == DATA {
         open = true
         if newer.get() == 0 {
           break
         }
       }
+
+      // What waits for an answer: a greeting, what comes after the change (the end of a
+      // handshake), and an alert.
+      full = kind != CHANGE and (kind != HANDSHAKE or changed or end > at + 5 and all.byte(at + 5) == HELLO)
+      changed = changed or kind == CHANGE
       ready.append(all.slice(at, end))
       at = end
     }
 
-    if ready.len() > 0 and not tcp.write_bytes(in_packets(ready.to_bytes())) {
-      far.close()
-      return
+    if ready.len() > 0 and (full or open) {
+      if not tcp.write_bytes(in_packets(ready.to_bytes())) {
+        far.close()
+        return
+      }
+      ready = []
     }
     held = all.slice(at, all.len()).to_list()
   }
