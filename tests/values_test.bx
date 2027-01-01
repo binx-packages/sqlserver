@@ -355,6 +355,8 @@ fn test_messages_are_cleaned() {
   assert_eq(clean("a\nb\u{1b}[31m\u{7f}c\u{85}d\u{2028}e\u{202e}f\u{2067}g é €", []), "a b [31m c d e f g é €")
   let long = clean("x".repeat(5000), [])
   assert_eq(long.len(), 4003)
+  // Cut in the middle of a letter: the server's text stopped the program.
+  assert(clean("x".repeat(3999) + "é".repeat(50), []).ends_with("x\u{fffd}..."))
 }
 
 fn test_secrets_are_hidden_in_every_form() {

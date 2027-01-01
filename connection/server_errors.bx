@@ -85,7 +85,7 @@ fn clean(text: String, secrets: List[String]) -> String {
   // A secret can have control characters itself: hidden as it is, and as it's shown.
   let shown = secrets.map(fn(s) => without_controls(s)).filter(fn(s) => s.trim() != "")
   let plain = hide(without_controls(hide(text, secrets)), shown)
-  plain.len() > LONGEST_TEXT ? (plain.slice(0, LONGEST_TEXT).to_bytes().to_string_lossy() + "...") : plain
+  plain.len() > LONGEST_TEXT ? (plain.to_bytes().slice(0, LONGEST_TEXT).to_string_lossy() + "...") : plain
 }
 
 private fn without_controls(text: String) -> String {
