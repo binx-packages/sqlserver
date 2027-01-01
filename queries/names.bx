@@ -13,17 +13,16 @@ import rows.cells.{shown}
 @trusted(sql)
 fn identifier(name: String) -> String! {
   let b = name.to_bytes()
-  var letters = 0
+  let letters = letters_of(name)
   for i in 0..b.len() {
     let c = b.byte(i)
     // C1 controls are 0xC2 and 0x80 to 0x9F.
     if c < 32 or c == 127 or c == 0xC2 and b.byte(i + 1) < 0xA0 {
       return Invalid("sqlserver: a name can't have control characters")
     }
-    letters += c & 0xC0 == 0x80 ? 0 : (c >= 0xF0 ? 2 : 1)
   }
   if letters == 0 or letters > 128 {
-    return Invalid("sqlserver: a name has from 1 to 128 letters, and {shown(name.slice(0, name.len() < 40 ? name.len() : 40))} has {letters}")
+    return Invalid("sqlserver: a name has from 1 to 128 letters, and {shown(first_letters(name, 40))} has {letters}")
   }
   "[" + name.replace("]", "]]") + "]"
 }
@@ -98,4 +97,23 @@ fn parts_of(name: String) -> List[String]! {
 @trusted(sql)
 fn from_the_program(sql: String) -> String {
   sql
+}
+
+// As SQL Server counts letters: most are one, an emoji two (UTF-16).
+fn letters_of(text: String) -> Int {
+  var n = 0
+  for i in 0..text.len() {
+    let c = text.byte(i)
+    n += c & 0xC0 == 0x80 ? 0 : (c >= 0xF0 ? 2 : 1)
+  }
+  n
+}
+
+// At most the first `most` bytes of `text`, without cutting a letter in two.
+fn first_letters(text: String, most: Int) -> String {
+  var end = text.len() < most ? text.len() : most
+  while end > 0 and end < text.len() and text.byte(end) & 0xC0 == 0x80 {
+    end -= 1
+  }
+  text.slice(0, end)
 }

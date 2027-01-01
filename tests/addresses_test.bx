@@ -2,6 +2,7 @@
   Addresses, in every way that people write them, and what is refused.
 */
 
+import queries.names.{identifier}
 import connection.addresses.{parse_url}
 
 private fn why(address: String) -> String {
@@ -155,5 +156,37 @@ fn test_no_message_shows_the_password() {
     "server=hunter2@db",
   ] {
     assert(not why(address).contains("hunter2"))
+  }
+}
+
+// The address is known by how it begins, and that may end in the middle of a letter.
+fn test_addresses_with_accents_anywhere() -> ! {
+  for n in 0..24 {
+    let c = parse_url("Server={"d".repeat(n + 1)};Database=Été;User ID=app;Password=x")?
+    assert_eq(c.database, "Été")
+  }
+  // 128 letters, whatever bytes they take.
+  let c = parse_url("sqlserver://app:x@db.example/?database=" + "é".repeat(128))?
+  assert_eq(c.database.len(), 256)
+  for long in ["é".repeat(129), "😀".repeat(65), "a".repeat(129)] {
+    match parse_url("sqlserver://app:x@db.example/?database=" + long) {
+      ok(_) -> panic("read")
+      err(e) -> assert(e.message.contains("128 letters"), e.message)
+    }
+  }
+  for odd in ["é", "漢".repeat(30), "a" + "é".repeat(140)] {
+    match parse_url(odd) {
+      ok(_) -> panic("read")
+      err(e) -> assert(e.message.contains("must look like"), e.message)
+    }
+  }
+}
+
+fn test_a_long_name_is_shown_by_its_first_letters() {
+  for start in ["", "a", "ab", "abc"] {
+    match identifier(start + "é漢".repeat(140)) {
+      ok(_) -> panic("quoted")
+      err(e) -> assert(e.message.contains("from 1 to 128 letters"), e.message)
+    }
   }
 }

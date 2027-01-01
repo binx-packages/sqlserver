@@ -7,12 +7,13 @@
     jdbc:sqlserver://host\instance:1433;databaseName=shop;user=app;password=...
 */
 
+import queries.names.{first_letters, letters_of}
 import url
 import connection.settings.{Config, setting_name}
 
 fn parse_url(address: String) -> Config! {
   let start = address.trim()
-  let low = start.slice(0, start.len() < 20 ? start.len() : 20).lower()
+  let low = first_letters(start, 20).lower()
 
   var c = Config()
   if low.starts_with("sqlserver://") {
@@ -48,7 +49,7 @@ fn checked(cfg: Config) -> Config! {
   }
   for text in [c.user, c.password, c.new_password, c.database, c.application, c.workstation] {
     // The login's message has room for 128 letters in each.
-    if text.len() > 128 {
+    if letters_of(text) > 128 {
       return Invalid("sqlserver: the user, the passwords, the database and the names in the address can have 128 letters at most")
     }
   }
