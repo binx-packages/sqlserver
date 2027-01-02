@@ -406,6 +406,7 @@ type Session {
     }
 
     var w = Writer()
+    var refused = false
     match self.rules.trick {
       "login-silence" -> {
         let _ = self.message()
@@ -414,28 +415,28 @@ type Session {
       "login-drop" -> return false
       "login-nothing" -> {
         w.bytes(done(0, 0, 0))
-        return self.goodbye(w.done())
+        refused = true
       }
       "login-version" -> {
         w.bytes(welcome(0x7000_0000))
         w.bytes(done(0, 0, 0))
-        return self.goodbye(w.done())
+        refused = true
       }
       "login-rows" -> {
         w.bytes(octets([0x79, 0, 0, 0, 0, 0x81, 0, 0]))
         w.bytes(done(0, 0, 0))
-        return self.goodbye(w.done())
+        refused = true
       }
       "login-repeats" -> {
         w.bytes(failure(18456, 14, "Login failed for user '{l.user}' with '{l.password}' ({utf16(l.password).hex()})"))
         w.bytes(done(2, 0, 0))
-        return self.goodbye(w.done())
+        refused = true
       }
       "login-question" -> {
         w.byte(0xED)
         w.int16(4)
         w.int32(1)
-        return self.goodbye(w.done())
+        refused = true
       }
       "login-asks" -> {
         // Who gives the token: asked of somebody who brings one, or twice.
@@ -481,6 +482,11 @@ type Session {
         }
       }
       _ -> {}
+    }
+
+    // (One line for all of them: the test can be over before what comes after it.)
+    if refused {
+      return self.goodbye(w.done())
     }
 
     var let_in = l.user == self.rules.user and l.password == self.rules.password
